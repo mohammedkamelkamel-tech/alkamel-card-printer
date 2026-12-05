@@ -11,6 +11,7 @@ import com.alkamel.cardprinter.data.local.entity.SavedNetworkEntity
 import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
 import com.alkamel.cardprinter.data.local.entity.normalizedDateKey
 import com.alkamel.cardprinter.data.local.model.CardCountsSummary
+import com.alkamel.cardprinter.data.local.model.CardSalesMeta
 import com.alkamel.cardprinter.data.local.model.ComprehensiveSalesReport
 import com.alkamel.cardprinter.data.local.model.PackageCardCount
 import com.alkamel.cardprinter.data.local.model.PeriodSalesSummary
@@ -107,7 +108,7 @@ class CardPrinterRepository(private val database: AlkamelDatabase) {
     fun observeCardCounts(): Flow<CardCountsSummary> = cardDao.observeCardCounts()
     fun observePackageCardCounts(): Flow<List<PackageCardCount>> = cardDao.observePackageCardCounts()
     suspend fun getAllCardsOnce(): List<CardEntity> = cardDao.getAllCardsOnce()
-    suspend fun getAllCardSalesMetaOnce() = cardDao.getAllCardSalesMetaOnce()
+    suspend fun getAllCardSalesMetaOnce(): List<CardSalesMeta> = cardDao.getAllCardSalesMetaOnce()
     suspend fun getAllUsernamesOnce(): List<String> = cardDao.getAllUsernamesOnce()
 
     suspend fun getCardsByUsernamesOnce(usernames: Collection<String>): List<CardEntity> {

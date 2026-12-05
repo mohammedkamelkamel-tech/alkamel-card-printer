@@ -1564,40 +1564,38 @@ object MikrotikSyncManager {
             if (normTargetTo != null && normTargetTo != todayKey) add(normTargetTo)
         }
 
-        suspend fun runTargetedSessionQueryForDay(isoDay: String) {
-            client.ensureConnected(credentials)
-            val params = if (resolvedIsV7) {
-                listOf("?>started=$isoDay 00:00:00", "?<started=$isoDay 23:59:59") + currentSessProplist()
-            } else {
-                val v6Day = formatRouterOsV6Date(isoDay) ?: return
-                listOf("?>from-time=$v6Day 00:00:00", "?<from-time=$v6Day 23:59:59") + currentSessProplist()
-            }
-            val beforeCount = sessionsScanned
-            val res = client.executeStreaming(
-                command = currentSessCmd(),
-                params = params,
-                timeoutMs = TARGETED_SESSION_TIMEOUT_MS
-            ) { _, rec -> handleSessionRecord(rec) }
-            val trap = res.getOrNull()?.trapMessage ?: res.exceptionOrNull()?.message
-            if (sessionsScanned == beforeCount && isNoSuchCommandPrefixError(trap)) {
-                resolvedIsV7 = !resolvedIsV7
+        for (day in targetedDays) {
+            runCatching {
                 client.ensureConnected(credentials)
-                val altParams = if (resolvedIsV7) {
-                    listOf("?>started=$isoDay 00:00:00", "?<started=$isoDay 23:59:59") + currentSessProplist()
+                val params = if (resolvedIsV7) {
+                    listOf("?>started=$day 00:00:00", "?<started=$day 23:59:59") + currentSessProplist()
                 } else {
-                    val v6Day = formatRouterOsV6Date(isoDay) ?: return
+                    val v6Day = formatRouterOsV6Date(day) ?: return@runCatching
                     listOf("?>from-time=$v6Day 00:00:00", "?<from-time=$v6Day 23:59:59") + currentSessProplist()
                 }
-                client.executeStreaming(
+                val beforeCount = sessionsScanned
+                val res = client.executeStreaming(
                     command = currentSessCmd(),
-                    params = altParams,
+                    params = params,
                     timeoutMs = TARGETED_SESSION_TIMEOUT_MS
                 ) { _, rec -> handleSessionRecord(rec) }
+                val trap = res.getOrNull()?.trapMessage ?: res.exceptionOrNull()?.message
+                if (sessionsScanned == beforeCount && isNoSuchCommandPrefixError(trap)) {
+                    resolvedIsV7 = !resolvedIsV7
+                    client.ensureConnected(credentials)
+                    val altParams = if (resolvedIsV7) {
+                        listOf("?>started=$day 00:00:00", "?<started=$day 23:59:59") + currentSessProplist()
+                    } else {
+                        val v6Day = formatRouterOsV6Date(day) ?: return@runCatching
+                        listOf("?>from-time=$v6Day 00:00:00", "?<from-time=$v6Day 23:59:59") + currentSessProplist()
+                    }
+                    client.executeStreaming(
+                        command = currentSessCmd(),
+                        params = altParams,
+                        timeoutMs = TARGETED_SESSION_TIMEOUT_MS
+                    ) { _, rec -> handleSessionRecord(rec) }
+                }
             }
-        }
-
-        for (day in targetedDays) {
-            runCatching { runTargetedSessionQueryForDay(day) }
         }
 
         // 1b. FAST ACTIVE SESSIONS PROBE: grabs currently connected User Manager sessions (<1s even with 47k+ cards)

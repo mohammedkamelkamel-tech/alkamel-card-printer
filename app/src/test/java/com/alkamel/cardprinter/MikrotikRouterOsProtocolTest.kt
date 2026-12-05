@@ -607,7 +607,15 @@ class MikrotikRouterOsProtocolTest {
                     client = api,
                     credentials = creds,
                     isV7 = false,
-                    sysStatus = MikrotikSystemStatus(routerOsVersion = "6.49.19 (long-term)"),
+                    sysStatus = MikrotikSystemStatus(
+                        cpuLoadPercent = 18,
+                        activeConnectionsCount = 2,
+                        uptimeDisplay = "2d04h10m",
+                        totalDownloadBytes = 314572800L,
+                        totalDownloadDisplay = "300.0 MB",
+                        routerOsVersion = "6.49.19 (long-term)",
+                        boardName = "RB1100AHx4"
+                    ),
                     serverAccount = "admin",
                     cards = cards,
                     packages = packages,

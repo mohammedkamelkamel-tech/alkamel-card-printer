@@ -10,13 +10,13 @@ data class MikrotikCredentials(
 )
 
 data class MikrotikSystemStatus(
-    val cpuLoadPercent: Int,
-    val activeConnectionsCount: Int,
-    val uptimeDisplay: String,
-    val totalDownloadBytes: Long,
-    val totalDownloadDisplay: String,
-    val routerOsVersion: String,
-    val boardName: String,
+    val cpuLoadPercent: Int = 0,
+    val activeConnectionsCount: Int = 0,
+    val uptimeDisplay: String = "0m",
+    val totalDownloadBytes: Long = 0L,
+    val totalDownloadDisplay: String = "0 MB",
+    val routerOsVersion: String = "",
+    val boardName: String = "",
     val fetchedAtMillis: Long = System.currentTimeMillis()
 )
 
