@@ -39,8 +39,8 @@ data class DashboardUiState(
     val usedCardsCount: Int = 0,
     val expiredCardsCount: Int = 0,
     val packagesCount: Int = 0,
-    val totalSalesAmount: Double = 0.0,
-    val totalSalesCardsCount: Int = 0,
+    val todaySalesAmount: Double = 0.0,
+    val todaySalesCardsCount: Int = 0,
     val topSellingPackageName: String = "",
     val showFastSessionPrompt: Boolean = false,
     val isLoadingSessions: Boolean = false,
@@ -101,8 +101,8 @@ class DashboardViewModel(
                         usedCardsCount = bundle.cardCounts.usedCount,
                         expiredCardsCount = bundle.cardCounts.expiredCount,
                         packagesCount = bundle.packagesCount,
-                        totalSalesAmount = bundle.salesReport.allTime.totalAmount,
-                        totalSalesCardsCount = bundle.salesReport.allTime.totalCards,
+                        todaySalesAmount = bundle.salesReport.today.totalAmount,
+                        todaySalesCardsCount = bundle.salesReport.today.totalCards,
                         topSellingPackageName = bundle.salesReport.topSellingPackage?.packageName.orEmpty(),
                         showFastSessionPrompt = current.showFastSessionPrompt ||
                             (connected && session?.shouldPromptFastSessionLoad == true)

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
+import com.alkamel.cardprinter.data.local.entity.normalizedDateKey
 import com.alkamel.cardprinter.data.local.util.DateTimeUtils
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
@@ -48,14 +49,6 @@ data class SalesUiState(
     val errorMessage: String? = null
 )
 
-internal fun normalizeSalesDateKey(rawDateKey: String, createdAtMillis: Long): String {
-    val clean = rawDateKey.trim().replace('/', '-')
-    if (clean.length >= 10 && clean[4] == '-' && clean[7] == '-') {
-        return clean.substring(0, 10)
-    }
-    return DateTimeUtils.formatDateKey(createdAtMillis)
-}
-
 internal fun recalculateSalesState(state: SalesUiState): SalesUiState {
     val normalizedFrom = state.fromDate.trim().replace('/', '-')
     val normalizedTo = state.toDate.trim().replace('/', '-')
@@ -64,7 +57,7 @@ internal fun recalculateSalesState(state: SalesUiState): SalesUiState {
         state.allLogs
     } else {
         state.allLogs.filter { log ->
-            val logDate = normalizeSalesDateKey(log.dateKey, log.createdAt)
+            val logDate = log.normalizedDateKey()
             val afterFrom = normalizedFrom.isBlank() || logDate >= normalizedFrom
             val beforeTo = normalizedTo.isBlank() || logDate <= normalizedTo
             afterFrom && beforeTo

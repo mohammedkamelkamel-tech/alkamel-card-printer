@@ -79,6 +79,15 @@ import androidx.compose.ui.window.Dialog
 import com.alkamel.cardprinter.ui.navigation.AppRoutes
 import com.alkamel.cardprinter.ui.theme.AlkamelTheme
 import com.alkamel.cardprinter.ui.theme.SkyFabBlue
+import java.util.Locale
+
+private fun formatDashboardSalesAmount(amount: Double): String {
+    return if (amount % 1.0 == 0.0) {
+        amount.toLong().toString()
+    } else {
+        String.format(Locale.US, "%.2f", amount)
+    }
+}
 
 private data class DashboardTile(
     val title: String,
@@ -119,8 +128,8 @@ fun DashboardScreen(
         state.totalCardsCount,
         state.expiredCardsCount,
         state.packagesCount,
-        state.totalSalesAmount,
-        state.totalSalesCardsCount,
+        state.todaySalesAmount,
+        state.todaySalesCardsCount,
         state.topSellingPackageName,
         ext
     ) {
@@ -148,11 +157,7 @@ fun DashboardScreen(
             ),
             DashboardTile(
                 title = "المبيعات",
-                subtitle = if (state.totalSalesCardsCount > 0) {
-                    "${state.totalSalesAmount.toLong()} ريال • ${state.totalSalesCardsCount} كرت"
-                } else {
-                    "مبيعات كروت يوزر منجر"
-                },
+                subtitle = "${formatDashboardSalesAmount(state.todaySalesAmount)} ريال • ${state.todaySalesCardsCount} كرت",
                 icon = Icons.Rounded.MonetizationOn,
                 accentColor = ext.reportTeal,
                 route = AppRoutes.SALES

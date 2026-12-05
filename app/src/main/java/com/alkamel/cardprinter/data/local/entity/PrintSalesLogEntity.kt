@@ -5,6 +5,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.alkamel.cardprinter.data.local.model.PrintMethod
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
+import com.alkamel.cardprinter.data.local.util.DateTimeUtils
 
 @Entity(
     tableName = "print_sales_logs",
@@ -28,6 +29,18 @@ data class PrintSalesLogEntity(
     val dateKey: String,
     val createdAt: Long = System.currentTimeMillis()
 )
+
+/**
+ * Returns the canonical yyyy-MM-dd date key for this sales log entry, normalizing
+ * slash-formatted dates (e.g. 2026/12/05) and falling back to [createdAt] when blank.
+ */
+fun PrintSalesLogEntity.normalizedDateKey(): String {
+    val clean = dateKey.trim().replace('/', '-')
+    if (clean.length >= 10 && clean[4] == '-' && clean[7] == '-') {
+        return clean.substring(0, 10)
+    }
+    return DateTimeUtils.formatDateKey(createdAt)
+}
 
 /**
  * Returns the accurate number of operations represented by this sales log entry:

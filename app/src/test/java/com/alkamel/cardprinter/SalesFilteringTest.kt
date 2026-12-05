@@ -2,6 +2,7 @@ package com.alkamel.cardprinter
 
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
+import com.alkamel.cardprinter.data.repository.buildComprehensiveSalesReport
 import com.alkamel.cardprinter.ui.sales.SalesFilterKind
 import com.alkamel.cardprinter.ui.sales.SalesFilterOption
 import com.alkamel.cardprinter.ui.sales.SalesUiState
@@ -98,6 +99,35 @@ class SalesFilteringTest {
         assertEquals(360.0, result.totalAmount, 0.001)
         assertEquals(2, result.totalCardsCount)
         assertEquals(2, result.totalOperationsCount)
+    }
+
+    @Test
+    fun testCustomDateRangeComputesOnlySelectedRangeWithoutAffectingDashboardTodayStats() {
+        val customRange = recalculateSalesState(
+            SalesUiState(
+                fromDate = "2026-12-02",
+                toDate = "2026-12-03",
+                isShowAllMode = false,
+                allLogs = sampleLogs
+            )
+        )
+        assertEquals(2, customRange.visibleLogs.size)
+        assertEquals(18080.0, customRange.totalAmount, 0.001)
+        assertEquals(73, customRange.totalCardsCount)
+        assertEquals(2, customRange.totalOperationsCount)
+
+        // Dashboard Sales tile uses buildComprehensiveSalesReport(...).today — strictly today only
+        val dashboardReport = buildComprehensiveSalesReport(
+            logs = sampleLogs,
+            today = "2026-12-05",
+            yesterday = "2026-12-04",
+            weekStart = "2026-11-29",
+            monthStart = "2026-12-01"
+        )
+        assertEquals(360.0, dashboardReport.today.totalAmount, 0.001)
+        assertEquals(2, dashboardReport.today.totalCards)
+        assertEquals(18440.0, dashboardReport.allTime.totalAmount, 0.001)
+        assertEquals(75, dashboardReport.allTime.totalCards)
     }
 
     @Test

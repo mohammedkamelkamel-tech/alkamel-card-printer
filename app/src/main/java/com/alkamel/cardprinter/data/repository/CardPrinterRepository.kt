@@ -9,6 +9,7 @@ import com.alkamel.cardprinter.data.local.entity.CardTemplateEntity
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.entity.SavedNetworkEntity
 import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
+import com.alkamel.cardprinter.data.local.entity.normalizedDateKey
 import com.alkamel.cardprinter.data.local.model.CardCountsSummary
 import com.alkamel.cardprinter.data.local.model.ComprehensiveSalesReport
 import com.alkamel.cardprinter.data.local.model.PackageCardCount
@@ -288,38 +289,49 @@ class CardPrinterRepository(private val database: AlkamelDatabase) {
 
     fun observeComprehensiveSalesReport(): Flow<ComprehensiveSalesReport> =
         salesDao.observeAllSalesLogs().map { logs ->
-            val today = DateTimeUtils.todayDateKey()
-            val yesterday = DateTimeUtils.yesterdayDateKey()
-            val weekStart = DateTimeUtils.daysAgoDateKey(6)
-            val monthStart = DateTimeUtils.monthStartDateKey()
-
-            fun summarize(items: List<PrintSalesLogEntity>) = PeriodSalesSummary(
-                totalAmount = items.sumOf { it.totalAmount },
-                totalCards = items.sumOf { it.cardsCount },
-                operationsCount = items.sumOf { it.effectiveOperationsCount() }
-            )
-
-            val monthLogs = logs.filter { it.dateKey >= monthStart }
-            val topSource = if (monthLogs.isNotEmpty()) monthLogs else logs
-            val topPkg = topSource
-                .filter { it.packageName.isNotBlank() }
-                .groupBy { it.packageName }
-                .map { (name, items) ->
-                    TopSellingPackageStat(
-                        packageName = name,
-                        totalCards = items.sumOf { it.cardsCount },
-                        totalAmount = items.sumOf { it.totalAmount }
-                    )
-                }
-                .maxByOrNull { it.totalCards }
-
-            ComprehensiveSalesReport(
-                today = summarize(logs.filter { it.dateKey == today }),
-                yesterday = summarize(logs.filter { it.dateKey == yesterday }),
-                weekly = summarize(logs.filter { it.dateKey >= weekStart }),
-                monthly = summarize(monthLogs),
-                allTime = summarize(logs),
-                topSellingPackage = topPkg
+            buildComprehensiveSalesReport(
+                logs = logs,
+                today = DateTimeUtils.todayDateKey(),
+                yesterday = DateTimeUtils.yesterdayDateKey(),
+                weekStart = DateTimeUtils.daysAgoDateKey(6),
+                monthStart = DateTimeUtils.monthStartDateKey()
             )
         }
+}
+
+internal fun buildComprehensiveSalesReport(
+    logs: List<PrintSalesLogEntity>,
+    today: String,
+    yesterday: String,
+    weekStart: String,
+    monthStart: String
+): ComprehensiveSalesReport {
+    fun summarize(items: List<PrintSalesLogEntity>) = PeriodSalesSummary(
+        totalAmount = items.sumOf { it.totalAmount },
+        totalCards = items.sumOf { it.cardsCount },
+        operationsCount = items.sumOf { it.effectiveOperationsCount() }
+    )
+
+    val monthLogs = logs.filter { it.normalizedDateKey() >= monthStart }
+    val topSource = if (monthLogs.isNotEmpty()) monthLogs else logs
+    val topPkg = topSource
+        .filter { it.packageName.isNotBlank() }
+        .groupBy { it.packageName }
+        .map { (name, items) ->
+            TopSellingPackageStat(
+                packageName = name,
+                totalCards = items.sumOf { it.cardsCount },
+                totalAmount = items.sumOf { it.totalAmount }
+            )
+        }
+        .maxByOrNull { it.totalCards }
+
+    return ComprehensiveSalesReport(
+        today = summarize(logs.filter { it.normalizedDateKey() == today }),
+        yesterday = summarize(logs.filter { it.normalizedDateKey() == yesterday }),
+        weekly = summarize(logs.filter { it.normalizedDateKey() >= weekStart }),
+        monthly = summarize(monthLogs),
+        allTime = summarize(logs),
+        topSellingPackage = topPkg
+    )
 }
