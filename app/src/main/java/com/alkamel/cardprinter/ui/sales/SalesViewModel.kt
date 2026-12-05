@@ -35,7 +35,6 @@ data class SalesUiState(
     val fromDate: String = DateTimeUtils.todayDateKey(),
     val toDate: String = DateTimeUtils.todayDateKey(),
     val isShowAllMode: Boolean = false,
-    val hasExplicitDateFilter: Boolean = false,
     val selectedFilter: SalesFilterOption = SalesFilterOption.ALL,
     val availableFilters: List<SalesFilterOption> = listOf(SalesFilterOption.ALL),
     val allLogs: List<PrintSalesLogEntity> = emptyList(),
@@ -48,6 +47,83 @@ data class SalesUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null
 )
+
+internal fun normalizeSalesDateKey(rawDateKey: String, createdAtMillis: Long): String {
+    val clean = rawDateKey.trim().replace('/', '-')
+    if (clean.length >= 10 && clean[4] == '-' && clean[7] == '-') {
+        return clean.substring(0, 10)
+    }
+    return DateTimeUtils.formatDateKey(createdAtMillis)
+}
+
+internal fun recalculateSalesState(state: SalesUiState): SalesUiState {
+    val normalizedFrom = state.fromDate.trim().replace('/', '-')
+    val normalizedTo = state.toDate.trim().replace('/', '-')
+
+    val dateFiltered = if (state.isShowAllMode) {
+        state.allLogs
+    } else {
+        state.allLogs.filter { log ->
+            val logDate = normalizeSalesDateKey(log.dateKey, log.createdAt)
+            val afterFrom = normalizedFrom.isBlank() || logDate >= normalizedFrom
+            val beforeTo = normalizedTo.isBlank() || logDate <= normalizedTo
+            afterFrom && beforeTo
+        }
+    }
+
+    // Build dropdown options from the active date-scoped records (fallback to allLogs if current date has no rows yet)
+    val filterSource = if (dateFiltered.isNotEmpty()) dateFiltered else state.allLogs
+
+    val distinctVlans = filterSource
+        .map { it.connectionVlan.trim() }
+        .filter { it.isNotBlank() && it != "-" }
+        .distinct()
+        .sorted()
+        .map { SalesFilterOption(SalesFilterKind.VLAN, it, it) }
+
+    val distinctPackages = filterSource
+        .map { it.packageName.trim() }
+        .filter { it.isNotBlank() && it != "-" }
+        .distinct()
+        .sorted()
+        .map { SalesFilterOption(SalesFilterKind.PACKAGE, it, it) }
+
+    val options = buildList {
+        add(SalesFilterOption.ALL)
+        addAll(distinctVlans)
+        addAll(distinctPackages)
+    }
+
+    val activeFilter = if (
+        state.selectedFilter.kind == SalesFilterKind.ALL ||
+        options.any { it.kind == state.selectedFilter.kind && it.value == state.selectedFilter.value }
+    ) {
+        state.selectedFilter
+    } else {
+        SalesFilterOption.ALL
+    }
+
+    val filtered = when (activeFilter.kind) {
+        SalesFilterKind.ALL -> dateFiltered
+        SalesFilterKind.VLAN -> dateFiltered.filter {
+            it.connectionVlan.trim().equals(activeFilter.value, ignoreCase = true)
+        }
+        SalesFilterKind.PACKAGE -> dateFiltered.filter {
+            it.packageName.trim().equals(activeFilter.value, ignoreCase = true)
+        }
+    }
+
+    return state.copy(
+        fromDate = normalizedFrom,
+        toDate = normalizedTo,
+        availableFilters = options,
+        selectedFilter = activeFilter,
+        visibleLogs = filtered,
+        totalAmount = filtered.sumOf { it.totalAmount },
+        totalCardsCount = filtered.sumOf { it.cardsCount },
+        totalOperationsCount = filtered.sumOf { it.effectiveOperationsCount() }
+    )
+}
 
 class SalesViewModel(
     private val repository: CardPrinterRepository
@@ -65,20 +141,14 @@ class SalesViewModel(
                 (session?.isConnectedToMikrotik == true) to logs
             }.collect { (connected, logs) ->
                 _uiState.update { current ->
-                    val today = DateTimeUtils.todayDateKey()
-                    val effectiveShowAll = if (current.hasExplicitDateFilter) {
-                        current.isShowAllMode
-                    } else {
-                        // Show today's sales by default (matching the reference view);
-                        // automatically fall back to all dates if today has no records yet.
-                        logs.isNotEmpty() && logs.none { it.dateKey == today }
-                    }
-                    val next = current.copy(
-                        isConnectedToMikrotik = connected,
-                        allLogs = logs,
-                        isShowAllMode = effectiveShowAll
+                    // Strictly preserve the active date range (defaults to today on open).
+                    // Never auto-switch to all-dates mode unless the user explicitly selects "عرض جميع التواريخ".
+                    recalculateSalesState(
+                        current.copy(
+                            isConnectedToMikrotik = connected,
+                            allLogs = logs
+                        )
                     )
-                    recalculate(next)
                 }
             }
         }
@@ -86,18 +156,17 @@ class SalesViewModel(
 
     fun onFromDateChange(value: String) {
         _uiState.update { current ->
-            val clean = value.trim()
+            val clean = value.trim().replace('/', '-')
             val adjustedTo = if (clean.isNotBlank() && current.toDate.isNotBlank() && clean > current.toDate) {
                 clean
             } else {
                 current.toDate
             }
-            recalculate(
+            recalculateSalesState(
                 current.copy(
                     fromDate = clean,
                     toDate = adjustedTo,
-                    isShowAllMode = false,
-                    hasExplicitDateFilter = true
+                    isShowAllMode = false
                 )
             )
         }
@@ -105,18 +174,17 @@ class SalesViewModel(
 
     fun onToDateChange(value: String) {
         _uiState.update { current ->
-            val clean = value.trim()
+            val clean = value.trim().replace('/', '-')
             val adjustedFrom = if (clean.isNotBlank() && current.fromDate.isNotBlank() && clean < current.fromDate) {
                 clean
             } else {
                 current.fromDate
             }
-            recalculate(
+            recalculateSalesState(
                 current.copy(
                     fromDate = adjustedFrom,
                     toDate = clean,
-                    isShowAllMode = false,
-                    hasExplicitDateFilter = true
+                    isShowAllMode = false
                 )
             )
         }
@@ -124,7 +192,7 @@ class SalesViewModel(
 
     fun onFilterSelected(option: SalesFilterOption) {
         _uiState.update { current ->
-            recalculate(current.copy(selectedFilter = option))
+            recalculateSalesState(current.copy(selectedFilter = option))
         }
     }
 
@@ -132,11 +200,8 @@ class SalesViewModel(
 
     fun applyDateRangeSearch() {
         _uiState.update { current ->
-            recalculate(
-                current.copy(
-                    isShowAllMode = false,
-                    hasExplicitDateFilter = true
-                )
+            recalculateSalesState(
+                current.copy(isShowAllMode = false)
             )
         }
     }
@@ -144,12 +209,11 @@ class SalesViewModel(
     fun showTodaySales() {
         val today = DateTimeUtils.todayDateKey()
         _uiState.update { current ->
-            recalculate(
+            recalculateSalesState(
                 current.copy(
                     fromDate = today,
                     toDate = today,
-                    isShowAllMode = false,
-                    hasExplicitDateFilter = true
+                    isShowAllMode = false
                 )
             )
         }
@@ -157,10 +221,9 @@ class SalesViewModel(
 
     fun showAllSales() {
         _uiState.update { current ->
-            recalculate(
+            recalculateSalesState(
                 current.copy(
                     isShowAllMode = true,
-                    hasExplicitDateFilter = true,
                     selectedFilter = SalesFilterOption.ALL
                 )
             )
@@ -208,68 +271,5 @@ class SalesViewModel(
         viewModelScope.launch {
             repository.deleteSalesLog(logId)
         }
-    }
-
-    private fun recalculate(state: SalesUiState): SalesUiState {
-        val dateFiltered = if (state.isShowAllMode) {
-            state.allLogs
-        } else {
-            val from = state.fromDate.trim()
-            val to = state.toDate.trim()
-            state.allLogs.filter { log ->
-                val afterFrom = from.isBlank() || log.dateKey >= from
-                val beforeTo = to.isBlank() || log.dateKey <= to
-                afterFrom && beforeTo
-            }
-        }
-
-        // Build dropdown options from the current dataset (VLANs first, then Packages)
-        val distinctVlans = state.allLogs
-            .map { it.connectionVlan.trim() }
-            .filter { it.isNotBlank() && it != "-" }
-            .distinct()
-            .sorted()
-            .map { SalesFilterOption(SalesFilterKind.VLAN, it, it) }
-
-        val distinctPackages = state.allLogs
-            .map { it.packageName.trim() }
-            .filter { it.isNotBlank() && it != "-" }
-            .distinct()
-            .sorted()
-            .map { SalesFilterOption(SalesFilterKind.PACKAGE, it, it) }
-
-        val options = buildList {
-            add(SalesFilterOption.ALL)
-            addAll(distinctVlans)
-            addAll(distinctPackages)
-        }
-
-        val activeFilter = if (
-            state.selectedFilter.kind == SalesFilterKind.ALL ||
-            options.any { it.kind == state.selectedFilter.kind && it.value == state.selectedFilter.value }
-        ) {
-            state.selectedFilter
-        } else {
-            SalesFilterOption.ALL
-        }
-
-        val filtered = when (activeFilter.kind) {
-            SalesFilterKind.ALL -> dateFiltered
-            SalesFilterKind.VLAN -> dateFiltered.filter {
-                it.connectionVlan.trim().equals(activeFilter.value, ignoreCase = true)
-            }
-            SalesFilterKind.PACKAGE -> dateFiltered.filter {
-                it.packageName.trim().equals(activeFilter.value, ignoreCase = true)
-            }
-        }
-
-        return state.copy(
-            availableFilters = options,
-            selectedFilter = activeFilter,
-            visibleLogs = filtered,
-            totalAmount = filtered.sumOf { it.totalAmount },
-            totalCardsCount = filtered.sumOf { it.cardsCount },
-            totalOperationsCount = filtered.sumOf { it.effectiveOperationsCount() }
-        )
     }
 }

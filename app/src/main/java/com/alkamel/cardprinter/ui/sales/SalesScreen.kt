@@ -29,6 +29,8 @@ import androidx.compose.material.icons.rounded.PieChart
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -38,6 +40,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -426,21 +429,29 @@ fun SalesScreen(
                     }
                 }
 
-                // Subtle scope indicator only when viewing all dates or when operations differ from card count
+                // Show "النطاق: جميع التواريخ" ONLY when the user explicitly selected all-dates mode,
+                // or show the active date range when operations count differs from total cards count.
                 if (state.isShowAllMode || state.totalOperationsCount != state.totalCardsCount) {
+                    val rangeLabel = if (state.isShowAllMode) {
+                        "النطاق: جميع التواريخ"
+                    } else if (state.fromDate == state.toDate) {
+                        "النطاق: ${state.fromDate.replace('-', '/')}"
+                    } else {
+                        "النطاق: ${state.fromDate.replace('-', '/')} - ${state.toDate.replace('-', '/')}"
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (state.isShowAllMode) "النطاق: جميع التواريخ" else "النطاق: ${state.fromDate.replace('-', '/')} - ${state.toDate.replace('-', '/')}",
-                            color = Color.White.copy(alpha = 0.72f),
+                            text = rangeLabel,
+                            color = Color.White.copy(alpha = 0.78f),
                             fontSize = 11.sp
                         )
                         Text(
                             text = "العمليات: ${state.totalOperationsCount}",
-                            color = Color.White.copy(alpha = 0.72f),
+                            color = Color.White.copy(alpha = 0.78f),
                             fontSize = 11.sp
                         )
                     }
@@ -456,18 +467,60 @@ fun SalesScreen(
                     .weight(1f)
             ) {
                 if (state.visibleLogs.isEmpty()) {
+                    val emptyRangeText = if (state.isShowAllMode) {
+                        "لا توجد مبيعات مسجلة حالياً."
+                    } else if (state.fromDate == state.toDate) {
+                        "لا توجد مبيعات مسجلة لتاريخ ${state.fromDate.replace('-', '/')}."
+                    } else {
+                        "لا توجد مبيعات مسجلة في النطاق ${state.fromDate.replace('-', '/')} إلى ${state.toDate.replace('-', '/')}."
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(24.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = "لا توجد مبيعات مسجلة في النطاق المحدد.\nاضغط أيقونة التحديث بالأعلى لمزامنة مبيعات وجلسات يوزر منجر.",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "$emptyRangeText\nاضغط «تحديث المبيعات» لجلب أحدث سجلات اليوم من يوزر منجر.",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = viewModel::syncSalesFromMikrotik,
+                                    enabled = !state.isSyncing,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ext.royalActionBlue,
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Text(
+                                        text = if (state.isSyncing) "جاري التحديث..." else "تحديث المبيعات",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                if (!state.isShowAllMode && state.allLogs.isNotEmpty()) {
+                                    OutlinedButton(
+                                        onClick = viewModel::showAllSales,
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text(
+                                            text = "عرض جميع التواريخ",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else {
                     LazyColumn(
