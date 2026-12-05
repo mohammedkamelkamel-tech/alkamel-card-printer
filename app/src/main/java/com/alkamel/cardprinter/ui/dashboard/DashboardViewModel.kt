@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.alkamel.cardprinter.data.local.model.CardCountsSummary
 import com.alkamel.cardprinter.data.local.model.ComprehensiveSalesReport
+import com.alkamel.cardprinter.data.local.util.DateTimeUtils
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
 import com.alkamel.cardprinter.data.session.ActiveSession
@@ -58,6 +59,8 @@ class DashboardViewModel(
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
     private var livePollingJob: Job? = null
+    private var todaySalesAutoSyncJob: Job? = null
+    private var hasAutoSyncedTodaySales = false
     private var consecutiveTelemetryFailures = 0
 
     init {
@@ -108,6 +111,38 @@ class DashboardViewModel(
                             (connected && session?.shouldPromptFastSessionLoad == true)
                     )
                 }
+
+                if (
+                    connected &&
+                    session != null &&
+                    session.hasConfiguredRouter &&
+                    !hasAutoSyncedTodaySales &&
+                    !_uiState.value.isLoadingSessions &&
+                    todaySalesAutoSyncJob?.isActive != true &&
+                    bundle.salesReport.today.totalCards == 0 &&
+                    (bundle.cardCounts.totalCount > 0 || (status?.activeConnectionsCount ?: 0) > 0)
+                ) {
+                    hasAutoSyncedTodaySales = true
+                    triggerBackgroundTodaySalesSync(session)
+                }
+            }
+        }
+    }
+
+    private fun triggerBackgroundTodaySalesSync(session: ActiveSession) {
+        todaySalesAutoSyncJob?.cancel()
+        todaySalesAutoSyncJob = viewModelScope.launch {
+            val today = DateTimeUtils.todayDateKey()
+            MikrotikSyncManager.fetchLiveReportsMetrics(
+                credentials = session.toCredentials(),
+                loadType = session.loadType,
+                cards = emptyList(),
+                packages = emptyList(),
+                repository = repository,
+                targetFromDateKey = today,
+                targetToDateKey = today
+            ).onSuccess { metrics ->
+                LocalSessionHolder.updateLiveReportsMetrics(metrics)
             }
         }
     }
@@ -230,6 +265,7 @@ class DashboardViewModel(
 
             result.onSuccess { summary ->
                 consecutiveTelemetryFailures = 0
+                hasAutoSyncedTodaySales = true
                 LocalSessionHolder.updateConnectionStatus(
                     isConnected = true,
                     systemStatus = summary.systemStatus,
@@ -272,6 +308,8 @@ class DashboardViewModel(
 
     override fun onCleared() {
         stopLivePolling()
+        todaySalesAutoSyncJob?.cancel()
+        todaySalesAutoSyncJob = null
         super.onCleared()
     }
 

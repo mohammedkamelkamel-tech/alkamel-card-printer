@@ -304,7 +304,7 @@ fun CardGenerationScreen(
                             OutlinedTextField(
                                 value = state.countInput,
                                 onValueChange = viewModel::onCountChange,
-                                label = { Text("عدد الكروت") },
+                                label = { Text("عدد الكروت (حتى 3600)") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 shape = RoundedCornerShape(10.dp),
@@ -330,6 +330,18 @@ fun CardGenerationScreen(
                                     unfocusedTextColor = ext.inputText
                                 ),
                                 modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        if (!state.countWarningMessage.isNullOrBlank()) {
+                            Text(
+                                text = state.countWarningMessage.orEmpty(),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ext.reportAmberGold,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp)
                             )
                         }
 
@@ -620,6 +632,20 @@ fun CardGenerationScreen(
                             )
                         }
 
+                        if (state.totalPushChunks > 1 && !state.additionCompleted) {
+                            val reconnSuffix = if (state.pushReconnectedCount > 0) {
+                                "  •  إعادة اتصال تلقائي: ${state.pushReconnectedCount}"
+                            } else {
+                                ""
+                            }
+                            Text(
+                                text = "الدفعة الآمنة ${state.currentPushChunk} من ${state.totalPushChunks}$reconnSuffix",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+
                         if (state.failedCardsCount > 0) {
                             Text(
                                 text = "تعذرت إضافة ${state.failedCardsCount} كرت (قد تكون مكررة على السيرفر).",
@@ -633,27 +659,40 @@ fun CardGenerationScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Button(
-                            onClick = viewModel::dismissServerAdditionDialog,
-                            enabled = !state.isAddingToServer,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (state.additionCompleted) CompletedExitRoyalBlue else Color(0xFF94A3B8),
-                                contentColor = Color.White,
-                                disabledContainerColor = Color(0xFFCBD5E1),
-                                disabledContentColor = Color(0xFF64748B)
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ExitToApp,
-                                contentDescription = "خروج",
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("خروج", fontWeight = FontWeight.ExtraBold)
+                        if (state.isAddingToServer) {
+                            Button(
+                                onClick = viewModel::cancelAddCardsToServer,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ext.destructivePink,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                            ) {
+                                Text("إيقاف آمن", fontWeight = FontWeight.ExtraBold)
+                            }
+                        } else {
+                            Button(
+                                onClick = viewModel::dismissServerAdditionDialog,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (state.additionCompleted) CompletedExitRoyalBlue else Color(0xFF94A3B8),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ExitToApp,
+                                    contentDescription = "خروج",
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("خروج", fontWeight = FontWeight.ExtraBold)
+                            }
                         }
 
                         if (state.additionCompleted) {

@@ -25,6 +25,15 @@ data class CardSyncMeta(
     val sourceFileName: String?
 )
 
+data class CardSalesMeta(
+    val username: String,
+    val packageName: String,
+    val price: Double,
+    val serverAccount: String,
+    val dataUsageMb: Double,
+    val status: CardStatus
+)
+
 data class PeriodSalesSummary(
     val totalAmount: Double = 0.0,
     val totalCards: Int = 0,

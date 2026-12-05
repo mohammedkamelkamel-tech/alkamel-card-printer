@@ -28,6 +28,9 @@ data class CardGenerationConfig(
 
 object CardGeneratorEngine {
 
+    const val MAX_BATCH_SIZE = 3600
+    const val RECOMMENDED_SAFE_CHUNK_SIZE = 500
+
     private const val DIGITS = "0123456789"
     private const val ALPHANUM = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private val secureRandom = SecureRandom()
@@ -36,7 +39,7 @@ object CardGeneratorEngine {
         config: CardGenerationConfig,
         existingUsernames: Set<String>
     ): List<CardEntity> {
-        val targetCount = config.count.coerceIn(1, 2000)
+        val targetCount = config.count.coerceIn(1, MAX_BATCH_SIZE)
         val bodyLength = config.usernameLength.coerceIn(3, 24)
         val passLength = config.passwordLength.coerceIn(2, 16)
         val alphabet = if (config.charset == GenerationCharset.NUMBERS_ONLY) DIGITS else ALPHANUM

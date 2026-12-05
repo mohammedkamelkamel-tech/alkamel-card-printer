@@ -36,15 +36,68 @@ object CardBitmapRenderer {
         val bounds: RectF
     )
 
+    private const val DEFAULT_BG_MAX_WIDTH_PX = 960
+    private const val DEFAULT_BG_MAX_HEIGHT_PX = 960
+
     /**
-     * Decodes a template's independent background image once so rendering a full A4 page
-     * reuses the same decoded Bitmap without repeated disk I/O.
+     * Pure power-of-two downsampling calculator so oversized 4K/camera backgrounds never exhaust RAM
+     * or bloat large multi-page A4 PDFs while keeping crisp print quality for card cells.
      */
-    fun decodeBackgroundBitmap(template: CardTemplateEntity): Bitmap? {
+    internal fun calculateInSampleSize(
+        rawWidth: Int,
+        rawHeight: Int,
+        reqWidth: Int,
+        reqHeight: Int
+    ): Int {
+        if (rawWidth <= 0 || rawHeight <= 0 || reqWidth <= 0 || reqHeight <= 0) return 1
+        var inSampleSize = 1
+        if (rawHeight > reqHeight || rawWidth > reqWidth) {
+            val halfHeight = rawHeight / 2
+            val halfWidth = rawWidth / 2
+            while ((halfHeight / inSampleSize) >= reqHeight || (halfWidth / inSampleSize) >= reqWidth) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    /**
+     * Decodes a template's independent background image once with bounded resolution so rendering
+     * large multi-page A4 PDFs reuses a compact Bitmap without repeated disk I/O or OOM spikes.
+     */
+    fun decodeBackgroundBitmap(
+        template: CardTemplateEntity,
+        maxWidthPx: Int = DEFAULT_BG_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_BG_MAX_HEIGHT_PX
+    ): Bitmap? {
         val path = template.backgroundImagePath?.takeIf { it.isNotBlank() } ?: return null
         val file = File(path)
         if (!file.exists() || file.length() <= 0L) return null
-        return runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+            val sampleSize = calculateInSampleSize(
+                rawWidth = boundsOpts.outWidth,
+                rawHeight = boundsOpts.outHeight,
+                reqWidth = maxWidthPx,
+                reqHeight = maxHeightPx
+            )
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            try {
+                BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+            } catch (_: OutOfMemoryError) {
+                val fallbackOpts = BitmapFactory.Options().apply {
+                    inSampleSize = (sampleSize * 2).coerceAtLeast(2)
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeFile(file.absolutePath, fallbackOpts)
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /**

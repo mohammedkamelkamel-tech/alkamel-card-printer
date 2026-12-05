@@ -107,7 +107,18 @@ class CardPrinterRepository(private val database: AlkamelDatabase) {
     fun observeCardCounts(): Flow<CardCountsSummary> = cardDao.observeCardCounts()
     fun observePackageCardCounts(): Flow<List<PackageCardCount>> = cardDao.observePackageCardCounts()
     suspend fun getAllCardsOnce(): List<CardEntity> = cardDao.getAllCardsOnce()
+    suspend fun getAllCardSalesMetaOnce() = cardDao.getAllCardSalesMetaOnce()
     suspend fun getAllUsernamesOnce(): List<String> = cardDao.getAllUsernamesOnce()
+
+    suspend fun getCardsByUsernamesOnce(usernames: Collection<String>): List<CardEntity> {
+        if (usernames.isEmpty()) return emptyList()
+        val uniqueNames = usernames.distinct()
+        val result = ArrayList<CardEntity>(uniqueNames.size)
+        uniqueNames.chunked(500).forEach { chunk ->
+            result.addAll(cardDao.getCardsByUsernames(chunk))
+        }
+        return result
+    }
 
     suspend fun insertCardsIgnoringDuplicates(cards: List<CardEntity>): Result<Int> = safeDbCall {
         if (cards.isEmpty()) return@safeDbCall 0
@@ -123,7 +134,15 @@ class CardPrinterRepository(private val database: AlkamelDatabase) {
     suspend fun upsertCards(cards: List<CardEntity>): Result<Int> = safeDbCall {
         if (cards.isEmpty()) return@safeDbCall 0
         database.withTransaction {
-            val existingByUsername = cardDao.getAllCardSyncMetaOnce().associateBy { it.username }
+            val uniqueUsernames = cards.map { it.username }.distinct()
+            val existingByUsername = HashMap<String, com.alkamel.cardprinter.data.local.model.CardSyncMeta>(
+                (uniqueUsernames.size * 1.4f).toInt().coerceAtLeast(16)
+            )
+            uniqueUsernames.chunked(500).forEach { nameChunk ->
+                cardDao.getCardSyncMetaByUsernames(nameChunk).forEach { meta ->
+                    existingByUsername[meta.username] = meta
+                }
+            }
             val merged = cards.map { incoming ->
                 val existing = existingByUsername[incoming.username]
                 if (existing != null) {

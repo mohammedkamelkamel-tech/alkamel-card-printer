@@ -15,7 +15,9 @@ import com.alkamel.cardprinter.data.session.PrintQueueHolder
 import com.alkamel.cardprinter.data.util.CardGenerationConfig
 import com.alkamel.cardprinter.data.util.CardGeneratorEngine
 import com.alkamel.cardprinter.data.util.GenerationCharset
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +32,8 @@ class CardGenerationViewModel(
 
     private val _uiState = MutableStateFlow(CardGenerationUiState())
     val uiState: StateFlow<CardGenerationUiState> = _uiState.asStateFlow()
+
+    private var serverPushJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -80,7 +84,18 @@ class CardGenerationViewModel(
     fun onUsernameOnlyChange(usernameOnly: Boolean) = _uiState.update { it.copy(usernameOnly = usernameOnly) }
     fun onPackageNameManualChange(value: String) = _uiState.update { it.copy(selectedPackageName = value, selectedPackageId = null) }
     fun onPriceChange(value: String) = _uiState.update { it.copy(priceInput = value.filter { c -> c.isDigit() || c == '.' }) }
-    fun onCountChange(value: String) = _uiState.update { it.copy(countInput = value.filter { c -> c.isDigit() }.take(4)) }
+    fun onCountChange(value: String) {
+        val digits = value.filter { c -> c.isDigit() }.take(5)
+        val parsed = digits.toIntOrNull()
+        val warning = when {
+            parsed != null && parsed > CardGeneratorEngine.MAX_BATCH_SIZE ->
+                "الحد الأقصى للدفعة الواحدة هو ${CardGeneratorEngine.MAX_BATCH_SIZE} كرت — سيتم ضبط العدد تلقائياً عند التوليد."
+            parsed != null && parsed > 1000 ->
+                "دفعة كبيرة ($parsed كرت): سيتم الرفع إلى يوزر منجر تلقائياً على دفعات آمنة مع إعادة اتصال تلقائي."
+            else -> null
+        }
+        _uiState.update { it.copy(countInput = digits, countWarningMessage = warning) }
+    }
     fun onUsernameLengthChange(value: String) = _uiState.update { it.copy(usernameLengthInput = value.filter { c -> c.isDigit() }.take(2)) }
     fun onPasswordLengthChange(value: String) = _uiState.update { it.copy(passwordLengthInput = value.filter { c -> c.isDigit() }.take(2)) }
     fun onCommissionChange(value: String) = _uiState.update { it.copy(commissionInput = value.filter { c -> c.isDigit() || c == '.' }) }
@@ -109,7 +124,9 @@ class CardGenerationViewModel(
             }
             return
         }
-        val count = state.countInput.toIntOrNull()?.coerceIn(1, 2000) ?: 100
+        val requestedCount = state.countInput.toIntOrNull() ?: 100
+        val wasClamped = requestedCount > CardGeneratorEngine.MAX_BATCH_SIZE
+        val count = requestedCount.coerceIn(1, CardGeneratorEngine.MAX_BATCH_SIZE)
         val userLen = state.usernameLengthInput.toIntOrNull()?.coerceIn(3, 24) ?: 10
         val passLen = state.passwordLengthInput.toIntOrNull()?.coerceIn(2, 16) ?: 4
         val price = state.priceInput.toDoubleOrNull() ?: 0.0
@@ -147,8 +164,21 @@ class CardGenerationViewModel(
                 return@launch
             }
 
+            val clampNote = if (wasClamped) {
+                "تم ضبط العدد للحد الأقصى (${CardGeneratorEngine.MAX_BATCH_SIZE} كرت). "
+            } else {
+                ""
+            }
+            val updatedWarning = if (generated.size > 1000) {
+                "دفعة كبيرة (${generated.size} كرت): سيتم الرفع إلى يوزر منجر على دفعات آمنة مع حفظ تدريجي في قاعدة البيانات."
+            } else {
+                null
+            }
+
             _uiState.update {
                 it.copy(
+                    countInput = if (wasClamped) count.toString() else it.countInput,
+                    countWarningMessage = updatedWarning,
                     generatedCards = generated,
                     isAddedToServer = false,
                     additionCompleted = false,
@@ -156,8 +186,11 @@ class CardGenerationViewModel(
                     addedCardsCount = 0,
                     failedCardsCount = 0,
                     targetAdditionCount = generated.size,
+                    currentPushChunk = 0,
+                    totalPushChunks = 0,
+                    pushReconnectedCount = 0,
                     modalErrorMessage = null,
-                    statusMessage = "تم توليد ${generated.size} كرت. اضغط «اضافة الى السرفر» لرفعها إلى يوزر منجر."
+                    statusMessage = "${clampNote}تم توليد ${generated.size} كرت. اضغط «اضافة الى السرفر» لرفعها إلى يوزر منجر."
                 )
             }
         }
@@ -181,8 +214,9 @@ class CardGenerationViewModel(
         }
         if (state.isAddingToServer) return
 
-        viewModelScope.launch {
+        serverPushJob = viewModelScope.launch {
             val total = cardsToPush.size
+            val estChunks = ((total + CardGeneratorEngine.RECOMMENDED_SAFE_CHUNK_SIZE - 1) / CardGeneratorEngine.RECOMMENDED_SAFE_CHUNK_SIZE).coerceAtLeast(1)
             _uiState.update {
                 it.copy(
                     showServerAdditionDialog = true,
@@ -192,57 +226,91 @@ class CardGenerationViewModel(
                     addedCardsCount = 0,
                     failedCardsCount = 0,
                     targetAdditionCount = total,
+                    currentPushChunk = 1,
+                    totalPushChunks = estChunks,
+                    pushReconnectedCount = 0,
                     modalErrorMessage = null,
                     errorMessage = null
                 )
             }
 
-            val pushResult = MikrotikSyncManager.pushCardsToMikrotik(
-                credentials = session.toCredentials(),
-                loadType = NetworkLoadType.LOAD_USER_MANAGER,
-                cards = cardsToPush,
-                repository = repository,
-                onProgress = { prog ->
+            try {
+                val pushResult = MikrotikSyncManager.pushCardsToMikrotik(
+                    credentials = session.toCredentials(),
+                    loadType = NetworkLoadType.LOAD_USER_MANAGER,
+                    cards = cardsToPush,
+                    repository = repository,
+                    onProgress = { prog ->
+                        _uiState.update {
+                            it.copy(
+                                addedCardsCount = prog.addedToRouterCount,
+                                failedCardsCount = prog.failedCount,
+                                additionProgressPercent = prog.percent,
+                                currentPushChunk = prog.currentChunk,
+                                totalPushChunks = prog.totalChunks,
+                                pushReconnectedCount = prog.reconnectedCount
+                            )
+                        }
+                    }
+                )
+
+                pushResult.onSuccess { pushed ->
+                    LocalSessionHolder.updateConnectionStatus(isConnected = true, errorMessage = null)
+                    val pushedUsernames = pushed.map { it.username }
+                    val persistedCards = repository.getCardsByUsernamesOnce(pushedUsernames)
+                    val resolvedCards = if (persistedCards.isNotEmpty()) persistedCards else pushed
+
                     _uiState.update {
                         it.copy(
-                            addedCardsCount = prog.addedToRouterCount,
-                            failedCardsCount = prog.failedCount,
-                            additionProgressPercent = prog.percent
+                            generatedCards = resolvedCards,
+                            isAddedToServer = true,
+                            isAddingToServer = false,
+                            additionCompleted = true,
+                            additionProgressPercent = 100,
+                            addedCardsCount = pushed.size,
+                            statusMessage = "تمت إضافة ${pushed.size} من أصل $total كرت فعلياً إلى يوزر منجر بنجاح."
+                        )
+                    }
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "فشل إرسال الكروت إلى سيرفر يوزر منجر."
+                    _uiState.update {
+                        it.copy(
+                            isAddingToServer = false,
+                            additionCompleted = false,
+                            modalErrorMessage = msg,
+                            errorMessage = msg
                         )
                     }
                 }
-            )
-
-            pushResult.onSuccess { pushed ->
-                LocalSessionHolder.updateConnectionStatus(isConnected = true, errorMessage = null)
-                val pushedUsernames = pushed.map { it.username }.toSet()
-                val persistedCards = repository.getAllCardsOnce()
-                    .filter { it.username in pushedUsernames }
-                val resolvedCards = if (persistedCards.isNotEmpty()) persistedCards else pushed
-
-                _uiState.update {
-                    it.copy(
-                        generatedCards = resolvedCards,
-                        isAddedToServer = true,
-                        isAddingToServer = false,
-                        additionCompleted = true,
-                        additionProgressPercent = 100,
-                        addedCardsCount = pushed.size,
-                        statusMessage = "تمت إضافة ${pushed.size} من أصل $total كرت فعلياً إلى يوزر منجر بنجاح."
-                    )
+            } catch (_: CancellationException) {
+                val alreadyAdded = _uiState.value.addedCardsCount
+                val savedSoFar = if (alreadyAdded > 0) {
+                    repository.getCardsByUsernamesOnce(cardsToPush.map { it.username })
+                } else {
+                    emptyList()
                 }
-            }.onFailure { err ->
-                val msg = err.localizedMessage ?: "فشل إرسال الكروت إلى سيرفر يوزر منجر."
                 _uiState.update {
                     it.copy(
+                        generatedCards = if (savedSoFar.isNotEmpty()) savedSoFar else it.generatedCards,
+                        isAddedToServer = savedSoFar.isNotEmpty(),
                         isAddingToServer = false,
                         additionCompleted = false,
-                        modalErrorMessage = msg,
-                        errorMessage = msg
+                        showServerAdditionDialog = false,
+                        statusMessage = if (alreadyAdded > 0) {
+                            "تم إيقاف الإضافة بأمان بعد حفظ $alreadyAdded كرت في يوزر منجر."
+                        } else {
+                            "تم إلغاء عملية الإضافة إلى السيرفر."
+                        }
                     )
                 }
+            } finally {
+                serverPushJob = null
             }
         }
+    }
+
+    fun cancelAddCardsToServer() {
+        serverPushJob?.cancel()
     }
 
     fun dismissServerAdditionDialog() {

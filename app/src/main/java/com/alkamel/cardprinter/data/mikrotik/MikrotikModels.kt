@@ -40,7 +40,10 @@ data class MikrotikPushCardProgress(
     val addedToRouterCount: Int,
     val failedCount: Int,
     val totalCount: Int,
-    val percent: Int
+    val percent: Int,
+    val currentChunk: Int = 1,
+    val totalChunks: Int = 1,
+    val reconnectedCount: Int = 0
 )
 
 /**

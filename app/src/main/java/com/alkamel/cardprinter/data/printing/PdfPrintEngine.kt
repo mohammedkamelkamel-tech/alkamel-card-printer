@@ -22,7 +22,9 @@ import androidx.core.content.FileProvider
 import com.alkamel.cardprinter.data.local.entity.CardEntity
 import com.alkamel.cardprinter.data.local.entity.CardTemplateEntity
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -48,21 +50,24 @@ object PdfPrintEngine {
         template: CardTemplateEntity,
         title: String = "الكامل-طباعة الكروت",
         showCutGuides: Boolean = true,
-        showPageHeader: Boolean = true
+        showPageHeader: Boolean = true,
+        onProgress: (currentPage: Int, totalPages: Int) -> Unit = { _, _ -> }
     ): PdfResult = withContext(Dispatchers.IO) {
         if (cards.isEmpty()) return@withContext PdfResult.Error("لا توجد كروت لتوليد ملف PDF A4.")
         val safeTemplate = CardLayoutMetrics.sanitize(template)
+        val cols = safeTemplate.columnsPerPage.coerceIn(1, 6)
+        val rows = safeTemplate.rowsPerPage.coerceIn(1, 30)
+        val perPage = (cols * rows).coerceAtLeast(1)
+        val pages = ceil(cards.size.toDouble() / perPage).toInt().coerceAtLeast(1)
         val doc = PdfDocument()
         val preloadedBg = CardBitmapRenderer.decodeBackgroundBitmap(safeTemplate)
         try {
-            val cols = safeTemplate.columnsPerPage.coerceIn(1, 6)
-            val rows = safeTemplate.rowsPerPage.coerceIn(1, 30)
-            val perPage = (cols * rows).coerceAtLeast(1)
-            val pages = ceil(cards.size.toDouble() / perPage).toInt().coerceAtLeast(1)
             val dateStr = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date())
             val pkgSuffix = if (safeTemplate.packageName == "الكل") "" else " • ${safeTemplate.packageName}"
 
             for (p in 0 until pages) {
+                coroutineContext.ensureActive()
+                onProgress(p + 1, pages)
                 val page = doc.startPage(PdfDocument.PageInfo.Builder(A4_W, A4_H, p + 1).create())
                 val slice = cards.subList(p * perPage, minOf((p + 1) * perPage, cards.size))
                 CardBitmapRenderer.drawA4PageOnCanvas(
@@ -79,12 +84,20 @@ object PdfPrintEngine {
                 )
                 doc.finishPage(page)
             }
+            coroutineContext.ensureActive()
             saveDocument(context, doc, "alkamel_a4_cards")
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: OutOfMemoryError) {
+            PdfResult.Error(
+                "نفدت ذاكرة الجهاز أثناء توليد ملف PDF ($pages صفحة / ${cards.size} كرت). " +
+                    "جرّب تقليل عدد الكروت في الدفعة أو تعطيل رمز QR أو استخدام صورة خلفية أصغر."
+            )
+        } catch (e: Throwable) {
             PdfResult.Error("تعذر توليد ملف PDF A4: ${e.localizedMessage ?: "خطأ غير متوقع"}")
         } finally {
             preloadedBg?.recycle()
-            doc.close()
+            runCatching { doc.close() }
         }
     }
 
@@ -123,6 +136,7 @@ object PdfPrintEngine {
             val df = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
 
             for (p in 0 until pages) {
+                coroutineContext.ensureActive()
                 val page = doc.startPage(PdfDocument.PageInfo.Builder(A4_W, A4_H, p + 1).create())
                 val c = page.canvas
                 c.save()
@@ -170,11 +184,16 @@ object PdfPrintEngine {
                 c.restore()
                 doc.finishPage(page)
             }
+            coroutineContext.ensureActive()
             saveDocument(context, doc, "alkamel_a4_sales_report")
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: OutOfMemoryError) {
+            PdfResult.Error("نفدت ذاكرة الجهاز أثناء توليد تقرير المبيعات PDF. جرّب تقليص نطاق التواريخ.")
+        } catch (e: Throwable) {
             PdfResult.Error("تعذر توليد تقرير PDF: ${e.localizedMessage ?: ""}")
         } finally {
-            doc.close()
+            runCatching { doc.close() }
         }
     }
 

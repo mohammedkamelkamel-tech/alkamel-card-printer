@@ -125,23 +125,41 @@ class SalesViewModel(
     private val _uiState = MutableStateFlow(SalesUiState())
     val uiState: StateFlow<SalesUiState> = _uiState.asStateFlow()
 
+    private var hasAutoSyncedToday = false
+
     init {
         viewModelScope.launch {
             combine(
                 LocalSessionHolder.activeSession,
                 repository.observeAllSalesLogs()
             ) { session, logs ->
-                (session?.isConnectedToMikrotik == true) to logs
-            }.collect { (connected, logs) ->
+                session to logs
+            }.collect { (session, logs) ->
+                val connected = session?.isConnectedToMikrotik == true
+                var updatedState: SalesUiState? = null
                 _uiState.update { current ->
                     // Strictly preserve the active date range (defaults to today on open).
                     // Never auto-switch to all-dates mode unless the user explicitly selects "عرض جميع التواريخ".
-                    recalculateSalesState(
+                    val next = recalculateSalesState(
                         current.copy(
                             isConnectedToMikrotik = connected,
                             allLogs = logs
                         )
                     )
+                    updatedState = next
+                    next
+                }
+                val snap = updatedState
+                if (
+                    snap != null &&
+                    !hasAutoSyncedToday &&
+                    !snap.isShowAllMode &&
+                    snap.visibleLogs.isEmpty() &&
+                    session?.hasConfiguredRouter == true &&
+                    !snap.isSyncing
+                ) {
+                    hasAutoSyncedToday = true
+                    syncSalesFromMikrotikInternal(silentError = false)
                 }
             }
         }
@@ -192,23 +210,50 @@ class SalesViewModel(
     fun clearMessages() = _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
 
     fun applyDateRangeSearch() {
+        var nextState: SalesUiState? = null
         _uiState.update { current ->
-            recalculateSalesState(
+            val next = recalculateSalesState(
                 current.copy(isShowAllMode = false)
             )
+            nextState = next
+            next
+        }
+        val snap = nextState
+        val session = LocalSessionHolder.activeSession.value
+        if (
+            snap != null &&
+            !snap.isShowAllMode &&
+            snap.visibleLogs.isEmpty() &&
+            session?.hasConfiguredRouter == true &&
+            !snap.isSyncing
+        ) {
+            syncSalesFromMikrotik()
         }
     }
 
     fun showTodaySales() {
         val today = DateTimeUtils.todayDateKey()
+        var nextState: SalesUiState? = null
         _uiState.update { current ->
-            recalculateSalesState(
+            val next = recalculateSalesState(
                 current.copy(
                     fromDate = today,
                     toDate = today,
                     isShowAllMode = false
                 )
             )
+            nextState = next
+            next
+        }
+        val snap = nextState
+        val session = LocalSessionHolder.activeSession.value
+        if (
+            snap != null &&
+            snap.visibleLogs.isEmpty() &&
+            session?.hasConfiguredRouter == true &&
+            !snap.isSyncing
+        ) {
+            syncSalesFromMikrotik()
         }
     }
 
@@ -224,36 +269,48 @@ class SalesViewModel(
     }
 
     fun syncSalesFromMikrotik() {
+        syncSalesFromMikrotikInternal(silentError = false)
+    }
+
+    private fun syncSalesFromMikrotikInternal(silentError: Boolean) {
         val session = LocalSessionHolder.activeSession.value
         if (session == null || !session.hasConfiguredRouter) {
-            _uiState.update { it.copy(errorMessage = "لا يوجد اتصال فعلي بسيرفر يوزر منجر.") }
+            if (!silentError) {
+                _uiState.update { it.copy(errorMessage = "لا يوجد اتصال فعلي بسيرفر يوزر منجر.") }
+            }
             return
         }
         if (_uiState.value.isSyncing) return
+        val snapshot = _uiState.value
+        val targetFrom = if (snapshot.isShowAllMode) null else snapshot.fromDate.takeIf { it.isNotBlank() }
+        val targetTo = if (snapshot.isShowAllMode) null else snapshot.toDate.takeIf { it.isNotBlank() }
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
-            val cards = repository.getAllCardsOnce()
-            val packages = repository.getAllPackagesOnce()
+            // Pass cards = emptyList() so MikrotikSyncManager loads lightweight CardSalesMeta instead of 47k full entities
             MikrotikSyncManager.fetchLiveReportsMetrics(
                 credentials = session.toCredentials(),
                 loadType = session.loadType,
-                cards = cards,
-                packages = packages,
-                repository = repository
+                cards = emptyList(),
+                packages = emptyList(),
+                repository = repository,
+                targetFromDateKey = targetFrom,
+                targetToDateKey = targetTo
             ).onSuccess { metrics ->
                 LocalSessionHolder.updateConnectionStatus(isConnected = true, errorMessage = null)
                 LocalSessionHolder.updateLiveReportsMetrics(metrics)
                 _uiState.update {
                     it.copy(
                         isSyncing = false,
-                        statusMessage = "تم تحديث مبيعات يوزر منجر (${metrics.todaySales.totalCards} اليوم • ${metrics.allTimeSales.totalCards} إجمالي)."
+                        statusMessage = "تم تحديث مبيعات يوزر منجر (${metrics.todaySales.totalCards} كرت اليوم • ${metrics.allTimeSales.totalCards} إجمالي)."
                     )
                 }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
                         isSyncing = false,
-                        errorMessage = err.localizedMessage ?: "تعذر تحديث مبيعات يوزر منجر من المايكروتيك."
+                        errorMessage = if (silentError) it.errorMessage else {
+                            err.localizedMessage ?: "تعذر تحديث مبيعات يوزر منجر من المايكروتيك."
+                        }
                     )
                 }
             }

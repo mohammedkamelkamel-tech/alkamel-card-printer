@@ -7,6 +7,7 @@ import androidx.room.Query
 import androidx.room.Update
 import com.alkamel.cardprinter.data.local.entity.CardEntity
 import com.alkamel.cardprinter.data.local.model.CardCountsSummary
+import com.alkamel.cardprinter.data.local.model.CardSalesMeta
 import com.alkamel.cardprinter.data.local.model.CardStatus
 import com.alkamel.cardprinter.data.local.model.CardSyncMeta
 import com.alkamel.cardprinter.data.local.model.PackageCardCount
@@ -23,6 +24,15 @@ interface CardDao {
 
     @Query("SELECT id, username, price, isPrinted, printedAt, printedDateKey, createdAt, mikrotikId, sourceFileName FROM cards")
     suspend fun getAllCardSyncMetaOnce(): List<CardSyncMeta>
+
+    @Query("SELECT username, packageName, price, serverAccount, dataUsageMb, status FROM cards")
+    suspend fun getAllCardSalesMetaOnce(): List<CardSalesMeta>
+
+    @Query("SELECT id, username, price, isPrinted, printedAt, printedDateKey, createdAt, mikrotikId, sourceFileName FROM cards WHERE username IN (:usernames)")
+    suspend fun getCardSyncMetaByUsernames(usernames: List<String>): List<CardSyncMeta>
+
+    @Query("SELECT * FROM cards WHERE username IN (:usernames)")
+    suspend fun getCardsByUsernames(usernames: List<String>): List<CardEntity>
 
     @Query("SELECT username FROM cards")
     suspend fun getAllUsernamesOnce(): List<String>

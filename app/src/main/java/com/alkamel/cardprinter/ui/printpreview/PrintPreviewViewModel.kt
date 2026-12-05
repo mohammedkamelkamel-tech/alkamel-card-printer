@@ -19,6 +19,7 @@ import com.alkamel.cardprinter.data.printing.PdfResult
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
 import com.alkamel.cardprinter.data.session.LocalSessionHolder
 import com.alkamel.cardprinter.data.session.PrintQueueHolder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +45,8 @@ data class PrintPreviewUiState(
     val previewPageBitmap: Bitmap? = null,
     val isRenderingPreview: Boolean = false,
     val isGeneratingPdf: Boolean = false,
+    val pdfCurrentPage: Int = 0,
+    val pdfTotalPages: Int = 0,
     val lastGeneratedPdfFile: File? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null
@@ -59,6 +62,7 @@ class PrintPreviewViewModel(
 
     private var userManuallyPickedTemplateId: Long? = null
     private var previewRenderJob: Job? = null
+    private var pdfGenerationJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -171,30 +175,45 @@ class PrintPreviewViewModel(
         }
         previewRenderJob = viewModelScope.launch {
             _uiState.update { it.copy(isRenderingPreview = true) }
-            val rendered = withContext(Dispatchers.Default) {
-                val tpl = CardLayoutMetrics.sanitize(state.activeTemplate)
-                val cols = tpl.columnsPerPage.coerceIn(1, 6)
-                val rows = tpl.rowsPerPage.coerceIn(1, 30)
-                val perPage = (cols * rows).coerceAtLeast(1)
-                val startIdx = state.currentPageIndex * perPage
-                val slice = if (startIdx >= state.cardsToPrint.size) {
-                    emptyList()
-                } else {
-                    state.cardsToPrint.subList(startIdx, minOf(startIdx + perPage, state.cardsToPrint.size))
+            try {
+                val rendered = withContext(Dispatchers.Default) {
+                    val tpl = CardLayoutMetrics.sanitize(state.activeTemplate)
+                    val cols = tpl.columnsPerPage.coerceIn(1, 6)
+                    val rows = tpl.rowsPerPage.coerceIn(1, 30)
+                    val perPage = (cols * rows).coerceAtLeast(1)
+                    val startIdx = state.currentPageIndex * perPage
+                    val slice = if (startIdx >= state.cardsToPrint.size) {
+                        emptyList()
+                    } else {
+                        state.cardsToPrint.subList(startIdx, minOf(startIdx + perPage, state.cardsToPrint.size))
+                    }
+                    val dateStr = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date())
+                    val pkgSuffix = if (tpl.packageName == "الكل") "" else " • ${tpl.packageName}"
+                    CardBitmapRenderer.renderA4PageBitmap(
+                        cardsOnPage = slice,
+                        template = tpl,
+                        headerTitle = "الكامل-طباعة الكروت • ${tpl.name}$pkgSuffix (${state.cardsToPrint.size} كرت)",
+                        headerMeta = "A4 • صفحة ${state.currentPageIndex + 1}/${state.totalPages}  |  $dateStr",
+                        showCutGuides = state.settings.showCutGuidesOnA4,
+                        showPageHeader = state.settings.showHeaderOnA4
+                    )
                 }
-                val dateStr = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date())
-                val pkgSuffix = if (tpl.packageName == "الكل") "" else " • ${tpl.packageName}"
-                CardBitmapRenderer.renderA4PageBitmap(
-                    cardsOnPage = slice,
-                    template = tpl,
-                    headerTitle = "الكامل-طباعة الكروت • ${tpl.name}$pkgSuffix (${state.cardsToPrint.size} كرت)",
-                    headerMeta = "A4 • صفحة ${state.currentPageIndex + 1}/${state.totalPages}  |  $dateStr",
-                    showCutGuides = state.settings.showCutGuidesOnA4,
-                    showPageHeader = state.settings.showHeaderOnA4
-                )
+                _uiState.update { it.copy(previewPageBitmap = rendered, isRenderingPreview = false) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isRenderingPreview = false,
+                        errorMessage = "تعذر رسم معاينة صفحة A4 بسبب نقص الذاكرة."
+                    )
+                }
             }
-            _uiState.update { it.copy(previewPageBitmap = rendered, isRenderingPreview = false) }
         }
+    }
+
+    fun cancelPdfGeneration() {
+        pdfGenerationJob?.cancel()
     }
 
     fun generateAndPrintA4(
@@ -203,38 +222,80 @@ class PrintPreviewViewModel(
         onPdfReady: (File) -> Unit
     ) {
         val state = _uiState.value
+        if (state.isGeneratingPdf) return
         if (state.cardsToPrint.isEmpty()) {
             _uiState.update { it.copy(errorMessage = "لا توجد كروت جاهزة للطباعة.") }
             return
         }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isGeneratingPdf = true, errorMessage = null) }
-            val result = PdfPrintEngine.generateCardsGridPdf(
-                context = context,
-                cards = state.cardsToPrint,
-                template = CardLayoutMetrics.sanitize(state.activeTemplate),
-                title = "الكامل-طباعة الكروت",
-                showCutGuides = state.settings.showCutGuidesOnA4,
-                showPageHeader = state.settings.showHeaderOnA4
-            )
-            when (result) {
-                is PdfResult.Success -> {
-                    markPrintedAndLogSale(
-                        cards = state.cardsToPrint,
-                        method = if (launchDirectPrint) PrintMethod.ANDROID_PRINT_A4 else PrintMethod.PDF_A4_GRID
-                    )
-                    _uiState.update {
-                        it.copy(
-                            isGeneratingPdf = false,
-                            lastGeneratedPdfFile = result.file,
-                            statusMessage = "تم تجهيز ملف الطباعة A4 لـ ${state.cardsToPrint.size} كرت بنجاح."
-                        )
+        val safeTemplate = CardLayoutMetrics.sanitize(state.activeTemplate)
+        val perPage = (safeTemplate.columnsPerPage.coerceIn(1, 6) * safeTemplate.rowsPerPage.coerceIn(1, 30)).coerceAtLeast(1)
+        val estimatedPages = ceil(state.cardsToPrint.size.toDouble() / perPage).toInt().coerceAtLeast(1)
+
+        pdfGenerationJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isGeneratingPdf = true,
+                    pdfCurrentPage = 0,
+                    pdfTotalPages = estimatedPages,
+                    errorMessage = null
+                )
+            }
+            try {
+                val result = PdfPrintEngine.generateCardsGridPdf(
+                    context = context,
+                    cards = state.cardsToPrint,
+                    template = safeTemplate,
+                    title = "الكامل-طباعة الكروت",
+                    showCutGuides = state.settings.showCutGuidesOnA4,
+                    showPageHeader = state.settings.showHeaderOnA4,
+                    onProgress = { currentPage, totalPages ->
+                        _uiState.update {
+                            it.copy(
+                                pdfCurrentPage = currentPage,
+                                pdfTotalPages = totalPages
+                            )
+                        }
                     }
-                    onPdfReady(result.file)
+                )
+                when (result) {
+                    is PdfResult.Success -> {
+                        markPrintedAndLogSale(
+                            cards = state.cardsToPrint,
+                            method = if (launchDirectPrint) PrintMethod.ANDROID_PRINT_A4 else PrintMethod.PDF_A4_GRID
+                        )
+                        _uiState.update {
+                            it.copy(
+                                isGeneratingPdf = false,
+                                pdfCurrentPage = 0,
+                                pdfTotalPages = 0,
+                                lastGeneratedPdfFile = result.file,
+                                statusMessage = "تم تجهيز ملف الطباعة A4 لـ ${state.cardsToPrint.size} كرت ($estimatedPages صفحة) بنجاح."
+                            )
+                        }
+                        onPdfReady(result.file)
+                    }
+                    is PdfResult.Error -> {
+                        _uiState.update {
+                            it.copy(
+                                isGeneratingPdf = false,
+                                pdfCurrentPage = 0,
+                                pdfTotalPages = 0,
+                                errorMessage = result.message
+                            )
+                        }
+                    }
                 }
-                is PdfResult.Error -> {
-                    _uiState.update { it.copy(isGeneratingPdf = false, errorMessage = result.message) }
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isGeneratingPdf = false,
+                        pdfCurrentPage = 0,
+                        pdfTotalPages = 0,
+                        statusMessage = "تم إلغاء تجهيز ملف PDF."
+                    )
                 }
+            } finally {
+                pdfGenerationJob = null
             }
         }
     }

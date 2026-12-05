@@ -11,7 +11,12 @@ import com.alkamel.cardprinter.data.local.model.PrintMethod
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
 import com.alkamel.cardprinter.data.local.util.DateTimeUtils
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -33,9 +38,16 @@ import java.util.TimeZone
 object MikrotikSyncManager {
 
     private const val STREAM_BULK_TIMEOUT_MS = 240_000
+    private const val TARGETED_SESSION_TIMEOUT_MS = 20_000
+    private const val HISTORY_SESSION_TIMEOUT_MS = 45_000
+    private const val PAYMENTS_TIMEOUT_MS = 20_000
+    private const val LAST_SEEN_FALLBACK_TIMEOUT_MS = 35_000
     private const val SESSIONS_BULK_TIMEOUT_MS = 120_000
     private const val TELEMETRY_TIMEOUT_MS = 8_000
     private const val ACTIVE_QUERY_TIMEOUT_MS = 6_000
+    private const val PUSH_DB_FLUSH_BATCH_SIZE = 50
+    private const val PUSH_LOGICAL_CHUNK_SIZE = 500
+    private const val PUSH_MAX_RECONNECT_RETRIES = 2
 
     internal fun isNoSuchCommandPrefixError(message: String?): Boolean {
         if (message.isNullOrBlank()) return false
@@ -61,9 +73,16 @@ object MikrotikSyncManager {
         "sep" to "09", "oct" to "10", "nov" to "11", "dec" to "12"
     )
 
+    private val MONTH_NUM_TO_ABBR = mapOf(
+        "01" to "jan", "02" to "feb", "03" to "mar", "04" to "apr",
+        "05" to "may", "06" to "jun", "07" to "jul", "08" to "aug",
+        "09" to "sep", "10" to "oct", "11" to "nov", "12" to "dec"
+    )
+
     private val CURRENCY_SUFFIX_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:yr|ry|yer|sar|ريال)""", RegexOption.IGNORE_CASE)
     private val DURATION_TOKEN_REGEX = Regex("""(\d+)([wdhms])""", RegexOption.IGNORE_CASE)
     private val COLON_TIME_REGEX = Regex("""(?:^|\s)(\d{1,2}):(\d{2})(?::(\d{2}))?""")
+    private val TIME_ONLY_REGEX = Regex("""^\d{1,2}:\d{2}(?::\d{2})?$""")
     private val BYTE_SIZE_REGEX = Regex("""^\s*(\d+(?:\.\d+)?)\s*(tib|tb|t|gib|gb|g|mib|mb|m|kib|kb|k|b)?\s*$""", RegexOption.IGNORE_CASE)
 
     internal data class ProfileLimitationMeta(
@@ -116,7 +135,15 @@ object MikrotikSyncManager {
         val subnets: List<RouterCidrInterface> = emptyList()
     )
 
-    private data class UserManagerSalesSyncBundle(
+    internal data class UserLastSeenInfo(
+        val dateKey: String,
+        val millis: Long,
+        val packageName: String = "",
+        val totalBytes: Long = 0L,
+        val serverAccount: String = ""
+    )
+
+    internal data class UserManagerSalesSyncBundle(
         val salesLogs: List<PrintSalesLogEntity>,
         val liveMetrics: MikrotikLiveReportsMetrics
     )
@@ -264,6 +291,7 @@ object MikrotikSyncManager {
             val priceByPackage = HashMap<String, Double>()
             mergedPackages.forEach { priceByPackage[it.name.trim().lowercase()] = it.price }
 
+            val lastSeenByUser = HashMap<String, UserLastSeenInfo>(4096)
             val cardsResult = fetchAllUserManagerCardsStreaming(
                 client = client,
                 credentials = credentials,
@@ -274,7 +302,8 @@ object MikrotikSyncManager {
                 onCountProgress = { count ->
                     val pct = (30 + (count / 1200).coerceAtMost(35)).coerceIn(30, 65)
                     onProgress(pct, "جاري جلب كروت يوزر منجر... ($count كرت)")
-                }
+                },
+                outLastSeenByUser = lastSeenByUser
             )
             if (cardsResult.isFailure) {
                 return@withContext Result.failure(
@@ -332,7 +361,8 @@ object MikrotikSyncManager {
                     sysStatus = sysStatus,
                     serverAccount = credentials.username,
                     cards = fetchedCards,
-                    packages = mergedPackages
+                    packages = mergedPackages,
+                    preloadedLastSeenByUser = lastSeenByUser
                 )
             }.getOrElse {
                 buildFallbackSalesBundleFromCards(
@@ -431,9 +461,11 @@ object MikrotikSyncManager {
     suspend fun fetchLiveReportsMetrics(
         credentials: MikrotikCredentials,
         @Suppress("UNUSED_PARAMETER") loadType: NetworkLoadType,
-        cards: List<CardEntity>,
-        packages: List<CardPackageEntity>,
-        repository: CardPrinterRepository? = null
+        cards: List<CardEntity> = emptyList(),
+        packages: List<CardPackageEntity> = emptyList(),
+        repository: CardPrinterRepository? = null,
+        targetFromDateKey: String? = null,
+        targetToDateKey: String? = null
     ): Result<MikrotikLiveReportsMetrics> = withContext(Dispatchers.IO) {
         val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = STREAM_BULK_TIMEOUT_MS)
         try {
@@ -448,7 +480,17 @@ object MikrotikSyncManager {
             val isV7 = sysStatus.routerOsVersion.trim().startsWith("7")
 
             val resolvedCards = if (cards.isEmpty() && repository != null) {
-                repository.getAllCardsOnce()
+                repository.getAllCardSalesMetaOnce().map { meta ->
+                    CardEntity(
+                        username = meta.username,
+                        password = "",
+                        packageName = meta.packageName,
+                        price = meta.price,
+                        serverAccount = meta.serverAccount,
+                        dataUsageMb = meta.dataUsageMb,
+                        status = meta.status
+                    )
+                }
             } else {
                 cards
             }
@@ -465,12 +507,16 @@ object MikrotikSyncManager {
                 sysStatus = sysStatus,
                 serverAccount = credentials.username,
                 cards = resolvedCards,
-                packages = resolvedPackages
+                packages = resolvedPackages,
+                targetFromDateKey = targetFromDateKey,
+                targetToDateKey = targetToDateKey
             )
             if (repository != null && bundle.salesLogs.isNotEmpty()) {
                 repository.replaceSyncedMikrotikSalesLogs(bundle.salesLogs)
             }
             Result.success(bundle.liveMetrics)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -484,11 +530,24 @@ object MikrotikSyncManager {
         cards: List<CardEntity>,
         repository: CardPrinterRepository,
         onProgress: (MikrotikPushCardProgress) -> Unit
+    ): Result<List<CardEntity>> = pushCardsToMikrotikInternal(
+        credentials = credentials,
+        cards = cards,
+        onPersistBatch = { batch -> repository.upsertCards(batch) },
+        onProgress = onProgress
+    )
+
+    internal suspend fun pushCardsToMikrotikInternal(
+        credentials: MikrotikCredentials,
+        cards: List<CardEntity>,
+        onPersistBatch: suspend (List<CardEntity>) -> Unit,
+        onProgress: (MikrotikPushCardProgress) -> Unit
     ): Result<List<CardEntity>> = withContext(Dispatchers.IO) {
         if (cards.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("لا توجد كروت للإضافة."))
         }
         val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 25000)
+        val pendingDbBatch = ArrayList<CardEntity>(PUSH_DB_FLUSH_BATCH_SIZE)
         try {
             val loginRes = client.connectAndLogin(credentials)
             if (loginRes.isFailure) {
@@ -500,18 +559,27 @@ object MikrotikSyncManager {
             val sysStatus = fetchSystemStatusInternal(client, credentials)
             var resolvedIsV7 = sysStatus.routerOsVersion.trim().startsWith("7")
             val total = cards.size
-            val pushedCards = mutableListOf<CardEntity>()
+            val totalChunks = ((total + PUSH_LOGICAL_CHUNK_SIZE - 1) / PUSH_LOGICAL_CHUNK_SIZE).coerceAtLeast(1)
+            val pushedCards = ArrayList<CardEntity>(total)
             var addedCount = 0
             var failedCount = 0
             var lastRouterError: String? = null
 
-            cards.forEachIndexed { idx, card ->
+            for (idx in 0 until total) {
+                currentCoroutineContext().ensureActive()
+                val card = cards[idx]
+
+                if (!client.isOpen) {
+                    client.connectAndLogin(credentials)
+                }
+
                 var pushRes = pushSingleUserManagerCardInternal(
                     client = client,
                     isV7 = resolvedIsV7,
                     customer = credentials.username,
                     card = card
                 )
+
                 if (pushRes.isFailure && isNoSuchCommandPrefixError(pushRes.exceptionOrNull()?.message)) {
                     val altIsV7 = !resolvedIsV7
                     client.ensureConnected(credentials)
@@ -526,21 +594,61 @@ object MikrotikSyncManager {
                         pushRes = altRes
                     }
                 }
+
+                // Automatic socket recovery & retry if router dropped/timed out mid-batch
+                if (pushRes.isFailure && isRetryableTransportError(pushRes.exceptionOrNull(), client)) {
+                    for (attempt in 1..PUSH_MAX_RECONNECT_RETRIES) {
+                        currentCoroutineContext().ensureActive()
+                        client.close()
+                        delay(200L * attempt)
+                        val reconnRes = client.connectAndLogin(credentials)
+                        if (reconnRes.isFailure) {
+                            lastRouterError = reconnRes.exceptionOrNull()?.localizedMessage
+                            continue
+                        }
+                        val retryRes = pushSingleUserManagerCardInternal(
+                            client = client,
+                            isV7 = resolvedIsV7,
+                            customer = credentials.username,
+                            card = card
+                        )
+                        if (retryRes.isSuccess) {
+                            pushRes = retryRes
+                            break
+                        } else if (isDuplicateUserOnRouterError(retryRes.exceptionOrNull()?.message)) {
+                            // Card was already committed on MikroTik just before the socket ACK dropped
+                            pushRes = Result.success(null)
+                            break
+                        } else {
+                            pushRes = retryRes
+                            if (!isRetryableTransportError(retryRes.exceptionOrNull(), client)) {
+                                break
+                            }
+                        }
+                    }
+                }
+
                 if (pushRes.isSuccess) {
                     val createdId = pushRes.getOrNull()
                     val persistedCard = card.copy(
                         serverAccount = credentials.username,
                         mikrotikId = createdId
                     )
-                    repository.upsertCards(listOf(persistedCard))
                     pushedCards.add(persistedCard)
+                    pendingDbBatch.add(persistedCard)
                     addedCount++
+
+                    if (pendingDbBatch.size >= PUSH_DB_FLUSH_BATCH_SIZE) {
+                        onPersistBatch(pendingDbBatch.toList())
+                        pendingDbBatch.clear()
+                    }
                 } else {
                     failedCount++
                     lastRouterError = pushRes.exceptionOrNull()?.localizedMessage
                 }
 
                 val processed = idx + 1
+                val currentChunk = (idx / PUSH_LOGICAL_CHUNK_SIZE) + 1
                 val percent = ((processed * 100f) / total).toInt().coerceIn(1, 100)
                 onProgress(
                     MikrotikPushCardProgress(
@@ -548,9 +656,17 @@ object MikrotikSyncManager {
                         addedToRouterCount = addedCount,
                         failedCount = failedCount,
                         totalCount = total,
-                        percent = percent
+                        percent = percent,
+                        currentChunk = currentChunk,
+                        totalChunks = totalChunks,
+                        reconnectedCount = client.reconnectCount
                     )
                 )
+            }
+
+            if (pendingDbBatch.isNotEmpty()) {
+                onPersistBatch(pendingDbBatch.toList())
+                pendingDbBatch.clear()
             }
 
             if (addedCount == 0 && lastRouterError != null) {
@@ -560,11 +676,43 @@ object MikrotikSyncManager {
             }
 
             Result.success(pushedCards)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
+            if (pendingDbBatch.isNotEmpty()) {
+                withContext(NonCancellable) {
+                    runCatching { onPersistBatch(pendingDbBatch.toList()) }
+                    pendingDbBatch.clear()
+                }
+            }
             client.close()
         }
+    }
+
+    private fun isRetryableTransportError(error: Throwable?, client: MikrotikApiClient): Boolean {
+        if (!client.isOpen) return true
+        if (error == null) return false
+        if (error is IOException || error.cause is IOException) return true
+        val msg = error.message.orEmpty().lowercase(Locale.US)
+        return msg.contains("timeout") ||
+            msg.contains("timed out") ||
+            msg.contains("reset") ||
+            msg.contains("broken pipe") ||
+            msg.contains("closed") ||
+            msg.contains("eof") ||
+            msg.contains("مغلق") ||
+            msg.contains("انقطع") ||
+            msg.contains("انتهت مهلة")
+    }
+
+    private fun isDuplicateUserOnRouterError(message: String?): Boolean {
+        if (message.isNullOrBlank()) return false
+        val lower = message.lowercase(Locale.US)
+        return lower.contains("already have") ||
+            lower.contains("already exists") ||
+            lower.contains("duplicate")
     }
 
     suspend fun deleteCardsOnMikrotik(
@@ -911,12 +1059,13 @@ object MikrotikSyncManager {
         serverAccount: String,
         priceByPackage: Map<String, Double>,
         limitationsByProfile: Map<String, ProfileLimitationMeta>,
-        onCountProgress: (Int) -> Unit
+        onCountProgress: (Int) -> Unit,
+        outLastSeenByUser: MutableMap<String, UserLastSeenInfo>? = null
     ): Result<List<CardEntity>> {
         val primaryRes = if (isV7) {
             fetchV7CardsStreaming(client, credentials, serverAccount, priceByPackage, limitationsByProfile, onCountProgress)
         } else {
-            fetchV6CardsStreaming(client, credentials, serverAccount, priceByPackage, limitationsByProfile, onCountProgress)
+            fetchV6CardsStreaming(client, credentials, serverAccount, priceByPackage, limitationsByProfile, onCountProgress, outLastSeenByUser)
         }
         if (primaryRes.isSuccess) return primaryRes
 
@@ -926,7 +1075,7 @@ object MikrotikSyncManager {
         if (isNoSuchCommandPrefixError(primaryErrMsg)) {
             client.ensureConnected(credentials)
             val fallbackRes = if (isV7) {
-                fetchV6CardsStreaming(client, credentials, serverAccount, priceByPackage, limitationsByProfile, onCountProgress)
+                fetchV6CardsStreaming(client, credentials, serverAccount, priceByPackage, limitationsByProfile, onCountProgress, outLastSeenByUser)
             } else {
                 fetchV7CardsStreaming(client, credentials, serverAccount, priceByPackage, limitationsByProfile, onCountProgress)
             }
@@ -941,7 +1090,8 @@ object MikrotikSyncManager {
         serverAccount: String,
         priceByPackage: Map<String, Double>,
         limitationsByProfile: Map<String, ProfileLimitationMeta>,
-        onCountProgress: (Int) -> Unit
+        onCountProgress: (Int) -> Unit,
+        outLastSeenByUser: MutableMap<String, UserLastSeenInfo>? = null
     ): Result<List<CardEntity>> {
         val result = LinkedHashMap<String, CardEntity>(4096)
         val baseNow = System.currentTimeMillis()
@@ -1020,12 +1170,26 @@ object MikrotikSyncManager {
                 ?.takeIf { it > 0.0 }
                 ?: inferPriceFromPackageName(pkgName)
 
+            val resolvedAccount = u["customer"].orEmpty().trim().ifBlank { serverAccount }
+            if (outLastSeenByUser != null && hasLastSeen && (hasUsage || isActive)) {
+                val parsedLastSeenKey = parseMikrotikDateKey(lastSeen)
+                if (parsedLastSeenKey != null) {
+                    outLastSeenByUser[uname] = UserLastSeenInfo(
+                        dateKey = parsedLastSeenKey,
+                        millis = lastSeenMillis ?: parseDateKeyToMillis(parsedLastSeenKey),
+                        packageName = pkgName,
+                        totalBytes = totalBytes,
+                        serverAccount = resolvedAccount
+                    )
+                }
+            }
+
             result[uname] = CardEntity(
                 username = uname,
                 password = u["password"].orEmpty(),
                 packageName = pkgName,
                 price = resolvedPrice,
-                serverAccount = u["customer"].orEmpty().trim().ifBlank { serverAccount },
+                serverAccount = resolvedAccount,
                 mikrotikId = u[".id"],
                 status = status,
                 uptimeLabel = uptimeUsed,
@@ -1232,22 +1396,45 @@ object MikrotikSyncManager {
     }
 
     /**
-     * Streams ALL User Manager payments and sessions (RouterOS v6 & v7) without page limits,
-     * builds both [MikrotikLiveReportsMetrics] and unified [PrintSalesLogEntity] records for Room.
+     * Multi-stage User Manager sales & reports sync (RouterOS v6 & v7):
+     * 0. Reads /system/clock/print to resolve router clock & time-only timestamps accurately.
+     * 1. Runs fast targeted session queries for TODAY (and any user-selected date range) FIRST so
+     *    today's sales are never starved by tens of thousands of historical RouterOS v6 sessions.
+     * 2. Streams bounded historical sessions to establish earliest activation dates and past days.
+     * 3. Always checks User Manager payments (/payment/print) as complementary source.
+     * 4. Reconciles used cards via User Manager `last-seen` + currently active Hotspot/UM users
+     *    (using putIfAbsent so cards already activated on earlier days are NEVER double-counted).
      */
-    private suspend fun fetchUserManagerSalesAndReportsInternal(
+    internal suspend fun fetchUserManagerSalesAndReportsInternal(
         client: MikrotikApiClient,
         credentials: MikrotikCredentials,
         isV7: Boolean,
         sysStatus: MikrotikSystemStatus,
         serverAccount: String,
         cards: List<CardEntity>,
-        packages: List<CardPackageEntity>
+        packages: List<CardPackageEntity>,
+        targetFromDateKey: String? = null,
+        targetToDateKey: String? = null,
+        preloadedLastSeenByUser: Map<String, UserLastSeenInfo> = emptyMap(),
+        overrideTodayKey: String? = null
     ): UserManagerSalesSyncBundle {
-        val todayKey = DateTimeUtils.todayDateKey()
-        val yesterdayKey = DateTimeUtils.yesterdayDateKey()
-        val weekStartKey = DateTimeUtils.daysAgoDateKey(6)
-        val monthStartKey = DateTimeUtils.monthStartDateKey()
+        val todayKey = overrideTodayKey?.trim()?.replace('/', '-')?.takeIf { it.length >= 10 }?.substring(0, 10)
+            ?: DateTimeUtils.todayDateKey()
+        val yesterdayKey = computeOffsetDateKey(todayKey, -1) ?: DateTimeUtils.yesterdayDateKey()
+        val weekStartKey = computeOffsetDateKey(todayKey, -6) ?: DateTimeUtils.daysAgoDateKey(6)
+        val monthStartKey = if (todayKey.length >= 7) "${todayKey.substring(0, 7)}-01" else DateTimeUtils.monthStartDateKey()
+
+        val normTargetFrom = targetFromDateKey?.trim()?.replace('/', '-')?.takeIf { it.length >= 10 }?.substring(0, 10)
+        val normTargetTo = targetToDateKey?.trim()?.replace('/', '-')?.takeIf { it.length >= 10 }?.substring(0, 10)
+
+        // 0a. Read RouterOS system clock so time-only timestamps ("18:24:05") and v6 date queries match router time
+        val routerClockDateKey = runCatching {
+            client.ensureConnected(credentials)
+            val clockRes = client.execute("/system/clock/print", timeoutMs = 5_000).getOrNull()
+            val rawDate = clockRes?.takeIf { it.isSuccess }?.records?.firstOrNull()?.get("date")
+            parseMikrotikDateKey(rawDate, referenceDateKey = todayKey)
+        }.getOrNull()
+        val referenceDateKey = routerClockDateKey ?: todayKey
 
         val cardByUser = HashMap<String, CardEntity>((cards.size * 1.4f).toInt().coerceAtLeast(16))
         cards.forEach { cardByUser[it.username] = it }
@@ -1255,8 +1442,10 @@ object MikrotikSyncManager {
         val priceByPackage = HashMap<String, Double>()
         packages.forEach { priceByPackage[it.name.trim().lowercase()] = it.price }
 
-        fun resolveUserPackage(username: String): String =
-            cardByUser[username]?.packageName?.ifBlank { "يوزر منجر" } ?: "يوزر منجر"
+        fun resolveUserPackage(username: String, fallbackPkg: String = ""): String =
+            cardByUser[username]?.packageName?.takeIf { it.isNotBlank() }
+                ?: fallbackPkg.takeIf { it.isNotBlank() }
+                ?: "يوزر منجر"
 
         fun resolveUserPrice(username: String, fallbackPkg: String = ""): Double {
             val card = cardByUser[username]
@@ -1269,43 +1458,71 @@ object MikrotikSyncManager {
 
         val activeLiveBytes = sysStatus.totalDownloadBytes
 
-        // 0. Fetch lightweight RouterOS VLAN / Hotspot / IP / Bridge / ARP lookup tables
-        // so every sales card displays the real connected VLAN (with physical port ONLY as fallback).
+        // 0b. Fetch lightweight RouterOS VLAN / Hotspot / IP / Bridge / ARP lookup tables
         val vlanLookup = fetchRouterVlanLookupBestEffort(client, credentials)
 
-        // 1. Stream User Manager sessions (with nas-port-id, user-ip, calling-station-id for VLAN resolution)
         var sessionsScanned = 0
         var todaySessionBytes = 0L
         val earliestSessionDateByUser = HashMap<String, String>(4096)
         val earliestSessionMillisByUser = HashMap<String, Long>(4096)
         val userSessionBytes = HashMap<String, Long>(4096)
         val userConnectionVlan = HashMap<String, String>(4096)
+        val userPackageOverride = HashMap<String, String>(512)
+        val userAccountOverride = HashMap<String, String>(512)
         val todayActiveUsers = HashSet<String>()
         val yesterdayActiveUsers = HashSet<String>()
         val weekActiveUsers = HashSet<String>()
         val monthActiveUsers = HashSet<String>()
 
-        val sessPrimary = if (isV7) "/user-manager/session/print" else "/tool/user-manager/session/print"
-        val sessFallback = if (isV7) "/tool/user-manager/session/print" else "/user-manager/session/print"
-        val sessProplistPrimary = if (isV7) {
+        var resolvedIsV7 = isV7
+        fun currentSessCmd(): String = if (resolvedIsV7) "/user-manager/session/print" else "/tool/user-manager/session/print"
+        fun currentSessProplist(): List<String> = if (resolvedIsV7) {
             listOf("=.proplist=user,started,ended,download,upload,active,nas-port-id,user-address,calling-station-id")
         } else {
             listOf("=.proplist=user,from-time,till-time,download,upload,active,nas-port-id,user-ip,calling-station-id")
-        }
-        val sessProplistFallback = if (isV7) {
-            listOf("=.proplist=user,from-time,till-time,download,upload,active,nas-port-id,user-ip,calling-station-id")
-        } else {
-            listOf("=.proplist=user,started,ended,download,upload,active,nas-port-id,user-address,calling-station-id")
         }
 
+        fun recordActivationDate(user: String, dateKey: String, millis: Long) {
+            val prev = earliestSessionDateByUser[user]
+            if (prev == null || dateKey < prev) {
+                earliestSessionDateByUser[user] = dateKey
+                earliestSessionMillisByUser[user] = millis
+            } else if (dateKey == prev) {
+                val prevMs = earliestSessionMillisByUser[user] ?: Long.MAX_VALUE
+                if (millis < prevMs) {
+                    earliestSessionMillisByUser[user] = millis
+                }
+            }
+            if (dateKey == todayKey) todayActiveUsers.add(user)
+            if (dateKey == yesterdayKey) yesterdayActiveUsers.add(user)
+            if (dateKey >= weekStartKey) weekActiveUsers.add(user)
+            if (dateKey >= monthStartKey) monthActiveUsers.add(user)
+        }
+
+        fun updateUserVlan(user: String, candidate: String) {
+            if (candidate.isBlank() || candidate == "-") return
+            val existingVlan = userConnectionVlan[user].orEmpty()
+            val existingIsVlan = existingVlan.contains("vlan", ignoreCase = true)
+            val candidateIsVlan = candidate.contains("vlan", ignoreCase = true)
+            if (existingVlan.isBlank() || (!existingIsVlan && candidateIsVlan)) {
+                userConnectionVlan[user] = candidate
+            }
+        }
+
+        val seenSessionKeys = HashSet<String>(4096)
+
         fun handleSessionRecord(rec: Map<String, String>) {
-            sessionsScanned++
             val user = rec["user"].orEmpty().trim()
             val fromRaw = rec["from-time"] ?: rec["started"]
             val tillRaw = rec["till-time"] ?: rec["ended"]
-            val fromKey = parseMikrotikDateKey(fromRaw)
-            val tillKey = parseMikrotikDateKey(tillRaw)
-            val isActive = rec["active"].equals("true", ignoreCase = true)
+            val dedupKey = "${user}|${fromRaw.orEmpty()}|${tillRaw.orEmpty()}|${rec["download"].orEmpty()}"
+            if (!seenSessionKeys.add(dedupKey)) return
+
+            sessionsScanned++
+            val fromKey = parseMikrotikDateKey(fromRaw, referenceDateKey = referenceDateKey)
+            val tillKey = parseMikrotikDateKey(tillRaw, referenceDateKey = referenceDateKey)
+            val isActive = rec["active"].equals("true", ignoreCase = true) ||
+                rec["active"].equals("yes", ignoreCase = true)
             val dl = parseRouterOsBytes(rec["download"])
             val ul = parseRouterOsBytes(rec["upload"])
             val bytes = dl + ul
@@ -1316,25 +1533,13 @@ object MikrotikSyncManager {
 
             if (user.isNotBlank()) {
                 userSessionBytes[user] = (userSessionBytes[user] ?: 0L) + bytes
-                val effectiveDate = fromKey ?: tillKey
-                val effectiveMillis = parseMikrotikTimestampMillis(fromRaw ?: tillRaw)
+                val effectiveDate = fromKey ?: tillKey ?: if (isActive) todayKey else null
+                val effectiveMillis = parseMikrotikTimestampMillis(fromRaw ?: tillRaw, referenceDateKey = referenceDateKey)
                     ?: effectiveDate?.let { parseDateKeyToMillis(it) }
                     ?: System.currentTimeMillis()
                 if (effectiveDate != null) {
-                    val prev = earliestSessionDateByUser[user]
-                    if (prev == null || effectiveDate < prev) {
-                        earliestSessionDateByUser[user] = effectiveDate
-                        earliestSessionMillisByUser[user] = effectiveMillis
-                    } else if (effectiveDate == prev) {
-                        val prevMs = earliestSessionMillisByUser[user] ?: Long.MAX_VALUE
-                        if (effectiveMillis < prevMs) {
-                            earliestSessionMillisByUser[user] = effectiveMillis
-                        }
-                    }
+                    recordActivationDate(user, effectiveDate, effectiveMillis)
                     if (fromKey == todayKey || tillKey == todayKey || isActive) todayActiveUsers.add(user)
-                    if (fromKey == yesterdayKey) yesterdayActiveUsers.add(user)
-                    if (effectiveDate >= weekStartKey) weekActiveUsers.add(user)
-                    if (effectiveDate >= monthStartKey) monthActiveUsers.add(user)
                 }
 
                 val nasPortId = rec["nas-port-id"].orEmpty().trim()
@@ -1347,43 +1552,96 @@ object MikrotikSyncManager {
                     callingStationId = callingMac.ifBlank { activeHint?.third.orEmpty() },
                     lookup = vlanLookup
                 )
-                if (resolvedVlanOrPort.isNotBlank() && resolvedVlanOrPort != "-") {
-                    val existingVlan = userConnectionVlan[user].orEmpty()
-                    val existingIsVlan = existingVlan.contains("vlan", ignoreCase = true)
-                    val candidateIsVlan = resolvedVlanOrPort.contains("vlan", ignoreCase = true)
-                    if (existingVlan.isBlank() || (!existingIsVlan && candidateIsVlan)) {
-                        userConnectionVlan[user] = resolvedVlanOrPort
-                    }
+                updateUserVlan(user, resolvedVlanOrPort)
+            }
+        }
+
+        // 1. FAST TARGETED SESSIONS FIRST: query TODAY (and requested range if distinct) before any bulk history scan!
+        val targetedDays = LinkedHashSet<String>().apply {
+            add(todayKey)
+            if (routerClockDateKey != null && routerClockDateKey != todayKey) add(routerClockDateKey)
+            if (normTargetFrom != null && normTargetFrom != todayKey) add(normTargetFrom)
+            if (normTargetTo != null && normTargetTo != todayKey) add(normTargetTo)
+        }
+
+        suspend fun runTargetedSessionQueryForDay(isoDay: String) {
+            client.ensureConnected(credentials)
+            val params = if (resolvedIsV7) {
+                listOf("?>started=$isoDay 00:00:00", "?<started=$isoDay 23:59:59") + currentSessProplist()
+            } else {
+                val v6Day = formatRouterOsV6Date(isoDay) ?: return
+                listOf("?>from-time=$v6Day 00:00:00", "?<from-time=$v6Day 23:59:59") + currentSessProplist()
+            }
+            val beforeCount = sessionsScanned
+            val res = client.executeStreaming(
+                command = currentSessCmd(),
+                params = params,
+                timeoutMs = TARGETED_SESSION_TIMEOUT_MS
+            ) { _, rec -> handleSessionRecord(rec) }
+            val trap = res.getOrNull()?.trapMessage ?: res.exceptionOrNull()?.message
+            if (sessionsScanned == beforeCount && isNoSuchCommandPrefixError(trap)) {
+                resolvedIsV7 = !resolvedIsV7
+                client.ensureConnected(credentials)
+                val altParams = if (resolvedIsV7) {
+                    listOf("?>started=$isoDay 00:00:00", "?<started=$isoDay 23:59:59") + currentSessProplist()
+                } else {
+                    val v6Day = formatRouterOsV6Date(isoDay) ?: return
+                    listOf("?>from-time=$v6Day 00:00:00", "?<from-time=$v6Day 23:59:59") + currentSessProplist()
+                }
+                client.executeStreaming(
+                    command = currentSessCmd(),
+                    params = altParams,
+                    timeoutMs = TARGETED_SESSION_TIMEOUT_MS
+                ) { _, rec -> handleSessionRecord(rec) }
+            }
+        }
+
+        for (day in targetedDays) {
+            runCatching { runTargetedSessionQueryForDay(day) }
+        }
+
+        // 1b. FAST ACTIVE SESSIONS PROBE: grabs currently connected User Manager sessions (<1s even with 47k+ cards)
+        runCatching {
+            client.ensureConnected(credentials)
+            val activeFilter = if (resolvedIsV7) "?active=true" else "?active=yes"
+            client.executeStreaming(
+                command = currentSessCmd(),
+                params = listOf(activeFilter) + currentSessProplist(),
+                timeoutMs = 10_000
+            ) { _, rec -> handleSessionRecord(rec) }
+        }
+
+        // 2. BOUNDED HISTORICAL SESSION STREAM: fetches past days and resolves true earliest activation dates
+        runCatching {
+            val beforeHistory = sessionsScanned
+            client.ensureConnected(credentials)
+            val sessRes = client.executeStreaming(
+                command = currentSessCmd(),
+                params = currentSessProplist(),
+                timeoutMs = HISTORY_SESSION_TIMEOUT_MS
+            ) { _, rec -> handleSessionRecord(rec) }
+            val sessTrap = sessRes.getOrNull()?.trapMessage ?: sessRes.exceptionOrNull()?.message
+            if (sessionsScanned == beforeHistory && (sessRes.isFailure || sessRes.getOrNull()?.isSuccess != true)) {
+                if (isNoSuchCommandPrefixError(sessTrap)) {
+                    resolvedIsV7 = !resolvedIsV7
+                    client.ensureConnected(credentials)
+                    client.executeStreaming(
+                        command = currentSessCmd(),
+                        params = currentSessProplist(),
+                        timeoutMs = HISTORY_SESSION_TIMEOUT_MS
+                    ) { _, rec -> handleSessionRecord(rec) }
+                } else {
+                    client.ensureConnected(credentials)
+                    client.executeStreaming(
+                        command = currentSessCmd(),
+                        params = emptyList(),
+                        timeoutMs = HISTORY_SESSION_TIMEOUT_MS
+                    ) { _, rec -> handleSessionRecord(rec) }
                 }
             }
         }
 
-        client.ensureConnected(credentials)
-        val sessRes = client.executeStreaming(
-            command = sessPrimary,
-            params = sessProplistPrimary,
-            timeoutMs = SESSIONS_BULK_TIMEOUT_MS
-        ) { _, rec -> handleSessionRecord(rec) }
-        val sessTrap = sessRes.getOrNull()?.trapMessage ?: sessRes.exceptionOrNull()?.message
-        if (sessionsScanned == 0 && (sessRes.isFailure || sessRes.getOrNull()?.isSuccess != true)) {
-            if (isNoSuchCommandPrefixError(sessTrap)) {
-                client.ensureConnected(credentials)
-                client.executeStreaming(
-                    command = sessFallback,
-                    params = sessProplistFallback,
-                    timeoutMs = SESSIONS_BULK_TIMEOUT_MS
-                ) { _, rec -> handleSessionRecord(rec) }
-            } else {
-                client.ensureConnected(credentials)
-                client.executeStreaming(
-                    command = sessPrimary,
-                    params = emptyList(),
-                    timeoutMs = SESSIONS_BULK_TIMEOUT_MS
-                ) { _, rec -> handleSessionRecord(rec) }
-            }
-        }
-
-        // 2. Stream User Manager payments as secondary fallback when sessions are unavailable
+        // 3. ALWAYS CHECK USER MANAGER PAYMENTS (never skipped when old sessions exist!)
         var paymentsCount = 0
         var payTodayAmt = 0.0; var payTodayCnt = 0
         var payYestAmt = 0.0; var payYestCnt = 0
@@ -1394,15 +1652,16 @@ object MikrotikSyncManager {
         val recentIndividualPaymentLogs = ArrayList<PrintSalesLogEntity>()
         val historicalPaymentBuckets = LinkedHashMap<Pair<String, String>, PaymentBucket>()
 
-        val payPrimary = if (isV7) "/user-manager/payment/print" else "/tool/user-manager/payment/print"
-        val payFallback = if (isV7) "/tool/user-manager/payment/print" else "/user-manager/payment/print"
+        val payPrimary = if (resolvedIsV7) "/user-manager/payment/print" else "/tool/user-manager/payment/print"
+        val payFallback = if (resolvedIsV7) "/tool/user-manager/payment/print" else "/user-manager/payment/print"
 
         fun handlePaymentRecord(rec: Map<String, String>) {
             paymentsCount++
             val user = (rec["user"] ?: rec["user-orig"]).orEmpty().trim()
             val dateRaw = rec["trans-start"] ?: rec["date"] ?: rec["trans-end"]
-            val dateKey = parseMikrotikDateKey(dateRaw) ?: todayKey
-            val parsedMillis = parseMikrotikTimestampMillis(dateRaw) ?: parseDateKeyToMillis(dateKey)
+            val parsedDateKey = parseMikrotikDateKey(dateRaw, referenceDateKey = referenceDateKey) ?: return
+            val parsedMillis = parseMikrotikTimestampMillis(dateRaw, referenceDateKey = referenceDateKey)
+                ?: parseDateKeyToMillis(parsedDateKey)
             val explicitProfile = rec["profile"].orEmpty().trim()
             val pkg = explicitProfile
                 .ifBlank { cardByUser[user]?.packageName.orEmpty().trim() }
@@ -1424,13 +1683,23 @@ object MikrotikSyncManager {
                 )
             }
 
-            payAllAmt += rawPrice; payAllCnt++
-            if (dateKey == todayKey) { payTodayAmt += rawPrice; payTodayCnt++ }
-            if (dateKey == yesterdayKey) { payYestAmt += rawPrice; payYestCnt++ }
-            if (dateKey >= weekStartKey) { payWeekAmt += rawPrice; payWeekCnt++ }
-            if (dateKey >= monthStartKey) { payMonthAmt += rawPrice; payMonthCnt++ }
+            if (user.isNotBlank()) {
+                if (explicitProfile.isNotBlank()) userPackageOverride.putIfAbsent(user, explicitProfile)
+                if (accountLabel.isNotBlank()) userAccountOverride.putIfAbsent(user, accountLabel)
+                updateUserVlan(user, resolvedVlan)
+                // Merge payment date for users not yet covered by sessions (e.g., today's payment when session stream truncated)
+                if (user !in earliestSessionDateByUser) {
+                    recordActivationDate(user, parsedDateKey, parsedMillis)
+                }
+            }
 
-            if (dateKey >= monthStartKey && recentIndividualPaymentLogs.size < 1500) {
+            payAllAmt += rawPrice; payAllCnt++
+            if (parsedDateKey == todayKey) { payTodayAmt += rawPrice; payTodayCnt++ }
+            if (parsedDateKey == yesterdayKey) { payYestAmt += rawPrice; payYestCnt++ }
+            if (parsedDateKey >= weekStartKey) { payWeekAmt += rawPrice; payWeekCnt++ }
+            if (parsedDateKey >= monthStartKey) { payMonthAmt += rawPrice; payMonthCnt++ }
+
+            if (parsedDateKey >= monthStartKey && recentIndividualPaymentLogs.size < 3000) {
                 recentIndividualPaymentLogs.add(
                     PrintSalesLogEntity(
                         cardUsername = user.ifBlank { "دفعة يوزر منجر #$paymentsCount" },
@@ -1445,12 +1714,12 @@ object MikrotikSyncManager {
                         downloadMb = cardMb,
                         printMethod = PrintMethod.PDF_A4_GRID,
                         operationType = SaleOperationType.DIRECT_SALE,
-                        dateKey = dateKey,
+                        dateKey = parsedDateKey,
                         createdAt = parsedMillis
                     )
                 )
             } else {
-                val bucket = historicalPaymentBuckets.getOrPut(dateKey to pkg) { PaymentBucket() }
+                val bucket = historicalPaymentBuckets.getOrPut(parsedDateKey to pkg) { PaymentBucket() }
                 bucket.count++
                 bucket.totalAmount += rawPrice
                 bucket.totalDownloadBytes += cardBytes
@@ -1458,13 +1727,13 @@ object MikrotikSyncManager {
             }
         }
 
-        if (earliestSessionDateByUser.isEmpty()) {
+        runCatching {
             val payProplist = listOf("=.proplist=user,user-orig,customer,profile,price,trans-start,trans-end,method")
             client.ensureConnected(credentials)
             val payRes = client.executeStreaming(
                 command = payPrimary,
                 params = payProplist,
-                timeoutMs = SESSIONS_BULK_TIMEOUT_MS
+                timeoutMs = PAYMENTS_TIMEOUT_MS
             ) { _, rec -> handlePaymentRecord(rec) }
             val payTrap = payRes.getOrNull()?.trapMessage ?: payRes.exceptionOrNull()?.message
             if (paymentsCount == 0 && (payRes.isFailure || payRes.getOrNull()?.isSuccess != true)) {
@@ -1473,24 +1742,82 @@ object MikrotikSyncManager {
                     client.executeStreaming(
                         command = payFallback,
                         params = payProplist,
-                        timeoutMs = SESSIONS_BULK_TIMEOUT_MS
+                        timeoutMs = PAYMENTS_TIMEOUT_MS
                     ) { _, rec -> handlePaymentRecord(rec) }
                 } else {
                     client.executeStreaming(
                         command = payPrimary,
                         params = emptyList(),
-                        timeoutMs = SESSIONS_BULK_TIMEOUT_MS
+                        timeoutMs = PAYMENTS_TIMEOUT_MS
                     ) { _, rec -> handlePaymentRecord(rec) }
                 }
             }
         }
 
-        fun buildActivationPeriod(predicate: (String) -> Boolean, fallbackUsers: Set<String>): PeriodSalesSummary {
-            val matchedUsers = earliestSessionDateByUser
-                .filterValues(predicate)
-                .keys
-                .ifEmpty { fallbackUsers }
-            val totalAmount = matchedUsers.sumOf { resolveUserPrice(it) }
+        // 4. RECONCILE TODAY & MISSING DATES FROM USER MANAGER `last-seen` + LIVE ACTIVE USERS
+        // Critical on 47,000+ card RouterOS v6 routers where /session/print may truncate before reaching today!
+        val hasTodayInSessions = earliestSessionDateByUser.values.any { it == todayKey }
+        val hasRequestedRangeInSessions = if (normTargetFrom != null && normTargetTo != null) {
+            earliestSessionDateByUser.values.any { it >= normTargetFrom && it <= normTargetTo }
+        } else {
+            true
+        }
+
+        val resolvedLastSeen = if (preloadedLastSeenByUser.isNotEmpty()) {
+            preloadedLastSeenByUser
+        } else if (!resolvedIsV7 && (!hasTodayInSessions || !hasRequestedRangeInSessions)) {
+            fetchV6UsersLastSeenBestEffort(
+                client = client,
+                credentials = credentials,
+                serverAccount = serverAccount,
+                referenceDateKey = referenceDateKey
+            )
+        } else {
+            emptyMap()
+        }
+
+        resolvedLastSeen.forEach { (user, info) ->
+            // Only fill users NOT already present in historical sessions so older multi-day cards are never double-counted
+            if (user.isNotBlank() && user !in earliestSessionDateByUser) {
+                recordActivationDate(user, info.dateKey, info.millis)
+                if (info.totalBytes > 0L) {
+                    userSessionBytes[user] = maxOf(userSessionBytes[user] ?: 0L, info.totalBytes)
+                }
+                if (info.packageName.isNotBlank()) userPackageOverride.putIfAbsent(user, info.packageName)
+                if (info.serverAccount.isNotBlank()) userAccountOverride.putIfAbsent(user, info.serverAccount)
+                val activeHint = vlanLookup.activeUserHint[user]
+                if (activeHint != null) {
+                    val vlanLabel = resolveVlanOrPort(
+                        nasPortId = activeHint.first,
+                        userIp = activeHint.second,
+                        callingStationId = activeHint.third,
+                        lookup = vlanLookup
+                    )
+                    updateUserVlan(user, vlanLabel)
+                }
+            }
+        }
+
+        // Reconcile currently active Hotspot/User Manager users if still absent from session history
+        val nowMillis = System.currentTimeMillis()
+        vlanLookup.activeUserHint.forEach { (user, hint) ->
+            if (user.isNotBlank()) {
+                val vlanLabel = resolveVlanOrPort(
+                    nasPortId = hint.first,
+                    userIp = hint.second,
+                    callingStationId = hint.third,
+                    lookup = vlanLookup
+                )
+                updateUserVlan(user, vlanLabel)
+                if (user !in earliestSessionDateByUser) {
+                    recordActivationDate(user, todayKey, nowMillis)
+                }
+            }
+        }
+
+        fun buildActivationPeriod(predicate: (String) -> Boolean): PeriodSalesSummary {
+            val matchedUsers = earliestSessionDateByUser.filterValues(predicate).keys
+            val totalAmount = matchedUsers.sumOf { u -> resolveUserPrice(u, userPackageOverride[u].orEmpty()) }
             return PeriodSalesSummary(
                 totalAmount = totalAmount,
                 totalCards = matchedUsers.size,
@@ -1503,40 +1830,42 @@ object MikrotikSyncManager {
         val todaySales = if (usePayments) {
             PeriodSalesSummary(payTodayAmt, payTodayCnt, payTodayCnt)
         } else {
-            buildActivationPeriod({ it == todayKey }, todayActiveUsers)
+            buildActivationPeriod { it == todayKey }
         }
         val yesterdaySales = if (usePayments) {
             PeriodSalesSummary(payYestAmt, payYestCnt, payYestCnt)
         } else {
-            buildActivationPeriod({ it == yesterdayKey }, yesterdayActiveUsers)
+            buildActivationPeriod { it == yesterdayKey }
         }
         val weeklySales = if (usePayments) {
             PeriodSalesSummary(payWeekAmt, payWeekCnt, payWeekCnt)
         } else {
-            buildActivationPeriod({ it >= weekStartKey }, weekActiveUsers)
+            buildActivationPeriod { it >= weekStartKey }
         }
         val monthlySales = if (usePayments) {
             PeriodSalesSummary(payMonthAmt, payMonthCnt, payMonthCnt)
         } else {
-            buildActivationPeriod({ it >= monthStartKey }, monthActiveUsers)
+            buildActivationPeriod { it >= monthStartKey }
         }
 
         val allTimeSales: PeriodSalesSummary
         val syncedSalesLogs: List<PrintSalesLogEntity>
 
         if (useSessionsFirst) {
-            // Preserve individual sold card rows for recent 30 days (up to 3,000 most recent cards)
-            // with each card's exact username, price, package, date, and resolved VLAN (or port fallback).
             val recentCardLogs = ArrayList<PrintSalesLogEntity>(1024)
             val olderBuckets = LinkedHashMap<Triple<String, String, String>, SessionSalesBucket>()
             var allCardsCount = 0
             var allAmount = 0.0
 
+            // Sort newest first so today's & recent individual cards always receive top priority
             val sortedEntries = earliestSessionDateByUser.entries
-                .sortedByDescending { earliestSessionMillisByUser[it.key] ?: parseDateKeyToMillis(it.value) }
+                .sortedWith(
+                    compareByDescending<Map.Entry<String, String>> { it.value }
+                        .thenByDescending { earliestSessionMillisByUser[it.key] ?: parseDateKeyToMillis(it.value) }
+                )
 
             sortedEntries.forEach { (user, activationDate) ->
-                val pkg = resolveUserPackage(user)
+                val pkg = resolveUserPackage(user, userPackageOverride[user].orEmpty())
                 val price = resolveUserPrice(user, pkg)
                 val bytes = maxOf(
                     userSessionBytes[user] ?: 0L,
@@ -1544,12 +1873,19 @@ object MikrotikSyncManager {
                 )
                 val vlanLabel = userConnectionVlan[user].orEmpty().ifBlank { "-" }
                 val millis = earliestSessionMillisByUser[user] ?: parseDateKeyToMillis(activationDate)
-                val acct = cardByUser[user]?.serverAccount?.ifBlank { serverAccount } ?: serverAccount
+                val acct = cardByUser[user]?.serverAccount?.ifBlank { userAccountOverride[user].orEmpty() }
+                    ?.ifBlank { serverAccount }
+                    ?: userAccountOverride[user]?.ifBlank { serverAccount }
+                    ?: serverAccount
 
                 allCardsCount++
                 allAmount += price
 
-                if (activationDate >= monthStartKey && recentCardLogs.size < 3000) {
+                val isPriorityDate = activationDate == todayKey ||
+                    activationDate == yesterdayKey ||
+                    (normTargetFrom != null && normTargetTo != null && activationDate >= normTargetFrom && activationDate <= normTargetTo)
+
+                if ((isPriorityDate || activationDate >= monthStartKey) && recentCardLogs.size < 6000) {
                     recentCardLogs.add(
                         PrintSalesLogEntity(
                             cardUsername = user,
@@ -1901,38 +2237,176 @@ object MikrotikSyncManager {
         return total
     }
 
-    fun parseMikrotikDateKey(raw: String?): String? {
-        if (raw.isNullOrBlank()) return null
-        val token = raw.trim().substringBefore(' ')
-        if (token.length >= 10 && token[4] == '-' && token[7] == '-') {
-            return token.substring(0, 10)
+    private suspend fun fetchV6UsersLastSeenBestEffort(
+        client: MikrotikApiClient,
+        credentials: MikrotikCredentials,
+        serverAccount: String,
+        referenceDateKey: String
+    ): Map<String, UserLastSeenInfo> {
+        val map = HashMap<String, UserLastSeenInfo>(4096)
+        runCatching {
+            client.ensureConnected(credentials)
+            val proplist = listOf("=.proplist=username,actual-profile,customer,download-used,upload-used,uptime-used,active,last-seen")
+            fun handleUser(u: Map<String, String>) {
+                val uname = (u["username"] ?: u["name"]).orEmpty().trim()
+                if (uname.isBlank()) return
+                val lastSeen = u["last-seen"].orEmpty().trim()
+                val isActive = u["active"].equals("true", ignoreCase = true) || u["active"].equals("yes", ignoreCase = true)
+                val dl = parseRouterOsBytes(u["download-used"])
+                val ul = parseRouterOsBytes(u["upload-used"])
+                val totalBytes = dl + ul
+                val uptimeSec = parseRouterOsDurationSeconds(u["uptime-used"])
+                val hasLastSeen = lastSeen.isNotBlank() && !lastSeen.equals("never", ignoreCase = true)
+                if (!isActive && !hasLastSeen && totalBytes <= 0L && uptimeSec <= 0L) return
+
+                val dateKey = parseMikrotikDateKey(lastSeen, referenceDateKey = referenceDateKey)
+                    ?: if (isActive) referenceDateKey else return
+                val millis = parseMikrotikTimestampMillis(lastSeen, referenceDateKey = referenceDateKey)
+                    ?: parseDateKeyToMillis(dateKey)
+                val actualProfile = u["actual-profile"].orEmpty().trim()
+                    .takeUnless { it.equals("none", ignoreCase = true) }
+                    .orEmpty()
+                val acct = u["customer"].orEmpty().trim().ifBlank { serverAccount }
+                map[uname] = UserLastSeenInfo(
+                    dateKey = dateKey,
+                    millis = millis,
+                    packageName = actualProfile,
+                    totalBytes = totalBytes,
+                    serverAccount = acct
+                )
+            }
+            val res = client.executeStreaming(
+                command = "/tool/user-manager/user/print",
+                params = proplist,
+                timeoutMs = LAST_SEEN_FALLBACK_TIMEOUT_MS
+            ) { _, u -> handleUser(u) }
+            val trap = res.getOrNull()?.trapMessage ?: res.exceptionOrNull()?.message
+            if (map.isEmpty() && (res.isFailure || res.getOrNull()?.isSuccess != true) && !isNoSuchCommandPrefixError(trap)) {
+                client.ensureConnected(credentials)
+                client.executeStreaming(
+                    command = "/tool/user-manager/user/print",
+                    params = emptyList(),
+                    timeoutMs = LAST_SEEN_FALLBACK_TIMEOUT_MS
+                ) { _, u -> handleUser(u) }
+            }
         }
-        val parts = token.split('/')
+        return map
+    }
+
+    internal fun formatRouterOsV6Date(isoDateKey: String): String? {
+        val clean = isoDateKey.trim().replace('/', '-')
+        if (clean.length < 10 || clean[4] != '-' || clean[7] != '-') return null
+        val year = clean.substring(0, 4)
+        val month = clean.substring(5, 7)
+        val day = clean.substring(8, 10)
+        val abbr = MONTH_NUM_TO_ABBR[month] ?: return null
+        return "$abbr/$day/$year"
+    }
+
+    private fun computeOffsetDateKey(baseDateKey: String, offsetDays: Int): String? {
+        return runCatching {
+            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val parsed = sdf.parse(baseDateKey) ?: return null
+            val cal = java.util.Calendar.getInstance().apply {
+                time = parsed
+                add(java.util.Calendar.DAY_OF_YEAR, offsetDays)
+            }
+            sdf.format(cal.time)
+        }.getOrNull()
+    }
+
+    /**
+     * Parses ALL RouterOS v6 & v7 date/timestamp strings into canonical `yyyy-MM-dd`:
+     * - ISO: `2026-12-05`, `2026-12-05 18:24:05`, `2026-12-05T18:24:05`
+     * - Slash ISO: `2026/12/05 18:24:05`
+     * - RouterOS v6: `dec/05/2026 18:24:05`, `Dec/5/2026`, `dec-05-2026`, `05/dec/2026`
+     * - Yearless current-year: `dec/05 18:24:05`
+     * - Time-only today shorthand: `18:24:05` -> [referenceDateKey]
+     */
+    fun parseMikrotikDateKey(
+        raw: String?,
+        referenceDateKey: String = DateTimeUtils.todayDateKey()
+    ): String? {
+        if (raw.isNullOrBlank()) return null
+        val clean = raw.trim()
+        if (clean.equals("never", ignoreCase = true) || clean.equals("none", ignoreCase = true) || clean == "-") {
+            return null
+        }
+
+        // RouterOS shorthand for today's events: time-only ("18:24:05")
+        if (TIME_ONLY_REGEX.matches(clean)) {
+            val ref = referenceDateKey.trim().replace('/', '-')
+            return if (ref.length >= 10 && ref[4] == '-' && ref[7] == '-') ref.substring(0, 10) else null
+        }
+
+        val token = clean.substringBefore(' ').substringBefore('T').trim()
+
+        // ISO yyyy-MM-dd or yyyy/MM/dd
+        if (token.length >= 10 && (token[4] == '-' || token[4] == '/') && (token[7] == '-' || token[7] == '/')) {
+            val y = token.substring(0, 4)
+            val m = token.substring(5, 7)
+            val d = token.substring(8, 10)
+            if (y.all { it.isDigit() } && m.all { it.isDigit() } && d.all { it.isDigit() }) {
+                return "$y-$m-$d"
+            }
+        }
+
+        val parts = token.split('/', '-')
         if (parts.size == 3) {
-            val monthNum = MONTH_ABBR_TO_NUM[parts[0].lowercase(Locale.US)] ?: return null
+            val p0 = parts[0].lowercase(Locale.US)
+            val p1 = parts[1].lowercase(Locale.US)
+            val p2 = parts[2].lowercase(Locale.US)
+            // MMM/dd/yyyy (e.g. dec/05/2026 or dec/5/2026)
+            MONTH_ABBR_TO_NUM[p0]?.let { monthNum ->
+                val day = p1.padStart(2, '0')
+                if (p2.length == 4 && p2.all { it.isDigit() } && day.length == 2 && day.all { it.isDigit() }) {
+                    return "$p2-$monthNum-$day"
+                }
+            }
+            // dd/MMM/yyyy (e.g. 05/dec/2026)
+            MONTH_ABBR_TO_NUM[p1]?.let { monthNum ->
+                val day = p0.padStart(2, '0')
+                if (p2.length == 4 && p2.all { it.isDigit() } && day.length == 2 && day.all { it.isDigit() }) {
+                    return "$p2-$monthNum-$day"
+                }
+            }
+        } else if (parts.size == 2) {
+            // Yearless RouterOS shorthand: MMM/dd (e.g. dec/05 18:24:05) -> attach year from referenceDateKey
+            val monthNum = MONTH_ABBR_TO_NUM[parts[0].lowercase(Locale.US)]
             val day = parts[1].padStart(2, '0')
-            val year = parts[2]
-            if (year.length == 4 && day.length == 2) {
-                return "$year-$monthNum-$day"
+            val refYear = referenceDateKey.trim().take(4)
+            if (monthNum != null && day.length == 2 && day.all { it.isDigit() } && refYear.length == 4 && refYear.all { it.isDigit() }) {
+                return "$refYear-$monthNum-$day"
             }
         }
         return null
     }
 
-    fun parseMikrotikTimestampMillis(raw: String?): Long? {
+    fun parseMikrotikTimestampMillis(
+        raw: String?,
+        referenceDateKey: String = DateTimeUtils.todayDateKey()
+    ): Long? {
         if (raw.isNullOrBlank()) return null
         val clean = raw.trim()
-        if (clean.equals("never", ignoreCase = true) || clean.equals("none", ignoreCase = true)) {
+        if (clean.equals("never", ignoreCase = true) || clean.equals("none", ignoreCase = true) || clean == "-") {
             return null
         }
-        val dateKey = parseMikrotikDateKey(clean) ?: return null
-        val timePart = clean.substringAfter(' ', missingDelimiterValue = "").trim()
-        val pattern = if (timePart.length >= 8 && timePart[2] == ':' && timePart[5] == ':') {
-            "yyyy-MM-dd HH:mm:ss"
+        val dateKey = parseMikrotikDateKey(clean, referenceDateKey = referenceDateKey) ?: return null
+        val timePart = if (TIME_ONLY_REGEX.matches(clean)) {
+            clean
         } else {
-            "yyyy-MM-dd"
+            clean.substringAfter(' ', missingDelimiterValue = "")
+                .ifBlank { clean.substringAfter('T', missingDelimiterValue = "") }
+                .trim()
         }
-        val input = if (pattern.contains("HH")) "$dateKey ${timePart.substring(0, 8)}" else dateKey
+        val normalizedTime = when {
+            timePart.length >= 8 && timePart[2] == ':' && timePart[5] == ':' -> timePart.substring(0, 8)
+            timePart.length == 7 && timePart[1] == ':' && timePart[4] == ':' -> "0$timePart"
+            timePart.length >= 5 && timePart[2] == ':' -> "${timePart.substring(0, 5)}:00"
+            else -> ""
+        }
+        val pattern = if (normalizedTime.isNotBlank()) "yyyy-MM-dd HH:mm:ss" else "yyyy-MM-dd"
+        val input = if (normalizedTime.isNotBlank()) "$dateKey $normalizedTime" else dateKey
         return runCatching {
             SimpleDateFormat(pattern, Locale.US).apply {
                 timeZone = TimeZone.getDefault()

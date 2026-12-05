@@ -1,11 +1,16 @@
 package com.alkamel.cardprinter
 
+import com.alkamel.cardprinter.data.local.entity.CardEntity
+import com.alkamel.cardprinter.data.local.entity.CardPackageEntity
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
 import com.alkamel.cardprinter.data.mikrotik.MikrotikApiClient
 import com.alkamel.cardprinter.data.mikrotik.MikrotikCredentials
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
+import com.alkamel.cardprinter.data.mikrotik.MikrotikSystemStatus
+import com.alkamel.cardprinter.ui.sales.SalesUiState
+import com.alkamel.cardprinter.ui.sales.recalculateSalesState
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -23,6 +28,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -459,6 +465,196 @@ class MikrotikRouterOsProtocolTest {
         }
     }
 
+    @Test
+    fun testPushCardsBatchesPersistenceAndRecoversFromMidBatchSocketDrop() = runBlocking {
+        val server = EmbeddedRouterOsServer(
+            expectedUser = "admin",
+            expectedPass = "pass",
+            routerOsVersion = "6.49.19 (long-term)",
+            dropSocketOnAddAttempt = 45
+        )
+
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "pass")
+            val cardsToPush = (1..120).map { idx ->
+                CardEntity(
+                    username = "batch-user-$idx",
+                    password = "",
+                    packageName = "100-Plus",
+                    price = 100.0
+                )
+            }
+            val persistedBatches = CopyOnWriteArrayList<Int>()
+            val persistedUsernames = CopyOnWriteArrayList<String>()
+            var lastReconnects = 0
+
+            val res = MikrotikSyncManager.pushCardsToMikrotikInternal(
+                credentials = creds,
+                cards = cardsToPush,
+                onPersistBatch = { batch ->
+                    persistedBatches.add(batch.size)
+                    persistedUsernames.addAll(batch.map { it.username })
+                },
+                onProgress = { prog ->
+                    lastReconnects = prog.reconnectedCount
+                }
+            )
+
+            assertTrue("Expected push to recover and succeed: ${res.exceptionOrNull()}", res.isSuccess)
+            assertEquals("All 120 cards must succeed despite mid-batch socket drop", 120, res.getOrThrow().size)
+            assertEquals("All 120 cards must be persisted", 120, persistedUsernames.distinct().size)
+            assertEquals("Persistence must be batched (50 + 50 + 20 = 3 calls, not 120)", listOf(50, 50, 20), persistedBatches.toList())
+            assertTrue("Expected at least 1 automatic reconnect after drop", lastReconnects >= 1)
+            assertTrue("Server should have accepted reconnect socket", srv.acceptedConnections.get() >= 2)
+        }
+    }
+
+    @Test
+    fun testSalesSyncCapturesTodaySalesWhenHistoricalSessionsTruncateEarlyAndPreservesPastDays() = runBlocking {
+        val server = EmbeddedRouterOsServer(
+            expectedUser = "admin",
+            expectedPass = "pass",
+            routerOsVersion = "6.49.19 (long-term)",
+            routerClockDate = "dec/05/2026",
+            vlanInterfaces = listOf(
+                mapOf("name" to "AP-57", "vlan-id" to "57", "interface" to "ether2"),
+                mapOf("name" to "AP-83", "vlan-id" to "83", "interface" to "ether2")
+            ),
+            // Bulk historical stream simulates 47k-card router truncating at 2026/12/03 (never reaches 2026/12/05)
+            v6HistoricalSessions = listOf(
+                mapOf(
+                    "user" to "old-card-1",
+                    "from-time" to "dec/02/2026 09:00:00",
+                    "till-time" to "dec/02/2026 11:00:00",
+                    "download" to "347709440",
+                    "upload" to "1048576",
+                    "active" to "false",
+                    "nas-port-id" to "AP-57"
+                ),
+                mapOf(
+                    "user" to "old-card-2",
+                    "from-time" to "dec/03/2026 14:30:00",
+                    "till-time" to "dec/03/2026 16:00:00",
+                    "download" to "52428800",
+                    "upload" to "1048576",
+                    "active" to "false",
+                    "nas-port-id" to "AP-83"
+                )
+            ),
+            // Targeted query for dec/05/2026 returns today's sessions (including RouterOS time-only shorthand)
+            v6TargetedSessionsByDay = mapOf(
+                "dec/05/2026" to listOf(
+                    mapOf(
+                        "user" to "today-card-1",
+                        "from-time" to "dec/05/2026 10:15:00",
+                        "till-time" to "dec/05/2026 12:00:00",
+                        "download" to "209715200",
+                        "upload" to "2097152",
+                        "active" to "false",
+                        "nas-port-id" to "AP-57"
+                    ),
+                    mapOf(
+                        "user" to "today-card-2",
+                        "from-time" to "18:10:05",
+                        "till-time" to "18:24:05",
+                        "download" to "104857600",
+                        "upload" to "1048576",
+                        "active" to "true",
+                        "nas-port-id" to "AP-83"
+                    )
+                )
+            ),
+            // Preloaded last-seen includes a 3rd new today card AND old-card-1 reused today (must NOT double-count!)
+            v6UsersCustomRecords = emptyList()
+        )
+
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "pass")
+            val client = MikrotikApiClient(connectTimeoutMs = 3000, readTimeoutMs = 10000)
+            client.use { api ->
+                assertTrue(api.connectAndLogin(creds).isSuccess)
+                val cards = listOf(
+                    CardEntity(username = "old-card-1", password = "", packageName = "80", price = 80.0),
+                    CardEntity(username = "old-card-2", password = "", packageName = "250", price = 250.0),
+                    CardEntity(username = "today-card-1", password = "", packageName = "180", price = 180.0),
+                    CardEntity(username = "today-card-2", password = "", packageName = "180", price = 180.0),
+                    CardEntity(username = "today-card-3", password = "", packageName = "180", price = 180.0)
+                )
+                val packages = listOf(
+                    CardPackageEntity(name = "80", price = 80.0),
+                    CardPackageEntity(name = "180", price = 180.0),
+                    CardPackageEntity(name = "250", price = 250.0)
+                )
+                val preloadedLastSeen = mapOf(
+                    "today-card-3" to MikrotikSyncManager.UserLastSeenInfo(
+                        dateKey = "2026-12-05",
+                        millis = 1796490000000L,
+                        packageName = "180",
+                        totalBytes = 50L * 1024L * 1024L,
+                        serverAccount = "admin"
+                    ),
+                    // Reused card that was originally activated on 2026-12-02: must stay on 2026-12-02!
+                    "old-card-1" to MikrotikSyncManager.UserLastSeenInfo(
+                        dateKey = "2026-12-05",
+                        millis = 1796493600000L,
+                        packageName = "80",
+                        totalBytes = 400L * 1024L * 1024L,
+                        serverAccount = "admin"
+                    )
+                )
+
+                val bundle = MikrotikSyncManager.fetchUserManagerSalesAndReportsInternal(
+                    client = api,
+                    credentials = creds,
+                    isV7 = false,
+                    sysStatus = MikrotikSystemStatus(routerOsVersion = "6.49.19 (long-term)"),
+                    serverAccount = "admin",
+                    cards = cards,
+                    packages = packages,
+                    targetFromDateKey = "2026-12-05",
+                    targetToDateKey = "2026-12-05",
+                    preloadedLastSeenByUser = preloadedLastSeen,
+                    overrideTodayKey = "2026-12-05"
+                )
+
+                // Today's sales: 3 cards (today-card-1, today-card-2, today-card-3) = 540.0 ريال (old-card-1 NOT double-counted)
+                assertEquals(3, bundle.liveMetrics.todaySales.totalCards)
+                assertEquals(540.0, bundle.liveMetrics.todaySales.totalAmount, 0.001)
+                assertEquals(5, bundle.liveMetrics.allTimeSales.totalCards)
+                assertEquals(870.0, bundle.liveMetrics.allTimeSales.totalAmount, 0.001)
+
+                // Default today filter in Sales screen shows exact 3 today cards & VLANs
+                val todayView = recalculateSalesState(
+                    SalesUiState(
+                        fromDate = "2026-12-05",
+                        toDate = "2026-12-05",
+                        isShowAllMode = false,
+                        allLogs = bundle.salesLogs
+                    )
+                )
+                assertEquals(3, todayView.totalCardsCount)
+                assertEquals(540.0, todayView.totalAmount, 0.001)
+                assertTrue(todayView.visibleLogs.any { it.cardUsername == "today-card-1" && it.connectionVlan == "AP-57 (VLAN 57)" })
+                assertTrue(todayView.visibleLogs.any { it.cardUsername == "today-card-2" && it.connectionVlan == "AP-83 (VLAN 83)" })
+                assertTrue(todayView.visibleLogs.any { it.cardUsername == "today-card-3" })
+
+                // Selecting past range (2026-12-02..2026-12-03) shows exact historical days on demand
+                val pastView = recalculateSalesState(
+                    SalesUiState(
+                        fromDate = "2026-12-02",
+                        toDate = "2026-12-03",
+                        isShowAllMode = false,
+                        allLogs = bundle.salesLogs
+                    )
+                )
+                assertEquals(2, pastView.totalCardsCount)
+                assertEquals(330.0, pastView.totalAmount, 0.001)
+                assertTrue(pastView.visibleLogs.any { it.cardUsername == "old-card-1" && it.dateKey == "2026-12-02" })
+                assertTrue(pastView.visibleLogs.any { it.cardUsername == "old-card-2" && it.dateKey == "2026-12-03" })
+            }
+        }
+    }
+
     /**
      * Minimal pure-JVM embedded RouterOS Binary API server for deterministic unit testing.
      */
@@ -467,6 +663,7 @@ class MikrotikRouterOsProtocolTest {
         private val expectedPass: String,
         private val requireLegacyMd5Login: Boolean = false,
         private val routerOsVersion: String = "6.49.19 (long-term)",
+        private val routerClockDate: String = "dec/05/2026",
         @Volatile var cpuLoad: Int = 20,
         private val uptime: String = "1d00h00m00s",
         @Volatile var hotspotActiveCount: Int = 0,
@@ -478,10 +675,19 @@ class MikrotikRouterOsProtocolTest {
         private val rejectV6Proplist: Boolean = false,
         private val rejectV7PrefixWithNoSuchCommandPrefix: Boolean = false,
         private val rejectV6PrefixWithNoSuchCommandPrefix: Boolean = false,
+        private val dropSocketOnAddAttempt: Int = 0,
         private val stallCommand: String? = null,
         private val stallDelayMs: Long = 0L,
+        private val vlanInterfaces: List<Map<String, String>> = emptyList(),
+        private val v6HistoricalSessions: List<Map<String, String>> = emptyList(),
+        private val v6TargetedSessionsByDay: Map<String, List<Map<String, String>>> = emptyMap(),
+        private val v6UsersCustomRecords: List<Map<String, String>> = emptyList(),
         private val onCommand: (String) -> Unit = {}
     ) : AutoCloseable {
+
+        private val addedUsers = ConcurrentHashMap.newKeySet<String>()
+        private val addAttempts = AtomicInteger(0)
+        private val droppedOnce = AtomicBoolean(false)
 
         private val serverSocket = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
         private val running = AtomicBoolean(true)
@@ -633,9 +839,50 @@ class MikrotikRouterOsProtocolTest {
                             }
                             writeSentence(out, listOf("!done"))
                         }
+                        "/system/clock/print" -> {
+                            writeSentence(
+                                out,
+                                listOf("!re", "=date=$routerClockDate", "=time=18:24:05")
+                            )
+                            writeSentence(out, listOf("!done"))
+                        }
+                        "/interface/vlan/print" -> {
+                            vlanInterfaces.forEach { v ->
+                                val reply = mutableListOf("!re")
+                                v.forEach { (k, value) -> reply.add("=$k=$value") }
+                                writeSentence(out, reply)
+                            }
+                            writeSentence(out, listOf("!done"))
+                        }
+                        "/tool/user-manager/session/print" -> {
+                            val fromFilter = words.firstOrNull { it.startsWith("?>from-time=") }
+                                ?.substringAfter("?>from-time=")
+                                ?.substringBefore(' ')
+                                ?.lowercase(Locale.US)
+                            val activeOnly = words.any { it.equals("?active=yes", ignoreCase = true) || it.equals("?active=true", ignoreCase = true) }
+                            val rows = when {
+                                fromFilter != null -> v6TargetedSessionsByDay[fromFilter].orEmpty()
+                                activeOnly -> (v6TargetedSessionsByDay.values.flatten() + v6HistoricalSessions)
+                                    .filter { it["active"].equals("true", ignoreCase = true) || it["active"].equals("yes", ignoreCase = true) }
+                                else -> v6HistoricalSessions
+                            }
+                            rows.forEach { s ->
+                                val reply = mutableListOf("!re")
+                                s.forEach { (k, value) -> reply.add("=$k=$value") }
+                                writeSentence(out, reply)
+                            }
+                            writeSentence(out, listOf("!done"))
+                        }
                         "/tool/user-manager/user/print" -> {
                             if (rejectV6Proplist && attrs.containsKey(".proplist")) {
                                 writeSentence(out, listOf("!trap", "=message=invalid proplist"))
+                                writeSentence(out, listOf("!done"))
+                            } else if (v6UsersCustomRecords.isNotEmpty()) {
+                                v6UsersCustomRecords.forEach { u ->
+                                    val reply = mutableListOf("!re")
+                                    u.forEach { (k, value) -> reply.add("=$k=$value") }
+                                    writeSentence(out, reply)
+                                }
                                 writeSentence(out, listOf("!done"))
                             } else {
                                 for (i in 1..userManagerCardsCount) {
@@ -653,6 +900,24 @@ class MikrotikRouterOsProtocolTest {
                                 }
                                 writeSentence(out, listOf("!done"))
                             }
+                        }
+                        "/tool/user-manager/user/add" -> {
+                            val attemptNum = addAttempts.incrementAndGet()
+                            if (dropSocketOnAddAttempt > 0 && attemptNum == dropSocketOnAddAttempt && droppedOnce.compareAndSet(false, true)) {
+                                // Simulate abrupt mid-batch TCP socket drop before sending !done
+                                socket.close()
+                                break
+                            }
+                            val uname = attrs["username"].orEmpty()
+                            if (uname.isNotBlank() && !addedUsers.add(uname)) {
+                                writeSentence(out, listOf("!trap", "=message=failure: user with the same name already exists"))
+                                writeSentence(out, listOf("!done"))
+                            } else {
+                                writeSentence(out, listOf("!done", "=ret=*$attemptNum"))
+                            }
+                        }
+                        "/tool/user-manager/user/create-and-activate-profile" -> {
+                            writeSentence(out, listOf("!done"))
                         }
                         else -> {
                             writeSentence(out, listOf("!done"))

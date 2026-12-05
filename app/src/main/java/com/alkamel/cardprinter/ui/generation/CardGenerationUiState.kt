@@ -17,6 +17,7 @@ data class CardGenerationUiState(
     val selectedPackageName: String = "",
     val priceInput: String = "",
     val countInput: String = "100",
+    val countWarningMessage: String? = null,
     val usernameLengthInput: String = "10",
     val passwordLengthInput: String = "4",
     val commissionInput: String = "",
@@ -32,6 +33,9 @@ data class CardGenerationUiState(
     val addedCardsCount: Int = 0,
     val failedCardsCount: Int = 0,
     val targetAdditionCount: Int = 0,
+    val currentPushChunk: Int = 0,
+    val totalPushChunks: Int = 0,
+    val pushReconnectedCount: Int = 0,
     val modalErrorMessage: String? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null

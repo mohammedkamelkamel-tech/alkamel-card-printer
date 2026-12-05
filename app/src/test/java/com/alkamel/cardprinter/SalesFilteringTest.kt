@@ -2,6 +2,7 @@ package com.alkamel.cardprinter
 
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
+import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
 import com.alkamel.cardprinter.data.repository.buildComprehensiveSalesReport
 import com.alkamel.cardprinter.ui.sales.SalesFilterKind
 import com.alkamel.cardprinter.ui.sales.SalesFilterOption
@@ -9,6 +10,8 @@ import com.alkamel.cardprinter.ui.sales.SalesUiState
 import com.alkamel.cardprinter.ui.sales.recalculateSalesState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -163,5 +166,36 @@ class SalesFilteringTest {
         assertEquals(18440.0, result.totalAmount, 0.001)
         assertEquals(75, result.totalCardsCount)
         assertEquals(4, result.totalOperationsCount)
+    }
+
+    @Test
+    fun testRouterOsDateParsingHandlesAllV6AndV7TimestampFormats() {
+        val refToday = "2026-12-05"
+
+        // Time-only shorthand used by RouterOS for today's events
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("18:24:05", refToday))
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("6:05:12", refToday))
+        assertNotNull(MikrotikSyncManager.parseMikrotikTimestampMillis("18:24:05", refToday))
+
+        // Standard RouterOS v6 MMM/dd/yyyy & yearless MMM/dd
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("dec/05/2026 18:24:05", refToday))
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("Dec/5/2026", refToday))
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("dec-05-2026 09:10:00", refToday))
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("05/dec/2026 09:10:00", refToday))
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("dec/05 18:24:05", refToday))
+
+        // RouterOS v7 ISO & slash-ISO
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("2026-12-05 18:24:05", refToday))
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("2026-12-05T18:24:05", refToday))
+        assertEquals("2026-12-05", MikrotikSyncManager.parseMikrotikDateKey("2026/12/05 18:24:05", refToday))
+
+        // Non-date sentinels
+        assertNull(MikrotikSyncManager.parseMikrotikDateKey("never", refToday))
+        assertNull(MikrotikSyncManager.parseMikrotikDateKey("", refToday))
+        assertNull(MikrotikSyncManager.parseMikrotikDateKey("-", refToday))
+
+        // Reverse formatting for RouterOS v6 targeted from-time queries
+        assertEquals("dec/05/2026", MikrotikSyncManager.formatRouterOsV6Date("2026-12-05"))
+        assertEquals("jan/01/2026", MikrotikSyncManager.formatRouterOsV6Date("2026/01/01"))
     }
 }

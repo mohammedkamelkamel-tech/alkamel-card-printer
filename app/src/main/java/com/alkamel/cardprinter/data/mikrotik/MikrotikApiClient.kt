@@ -58,6 +58,10 @@ class MikrotikApiClient(
     @Volatile
     private var lastCredentials: MikrotikCredentials? = null
 
+    @Volatile
+    var reconnectCount: Int = 0
+        private set
+
     val isOpen: Boolean
         get() = socket?.let {
             it.isConnected && !it.isClosed && !it.isInputShutdown && !it.isOutputShutdown
@@ -153,11 +157,15 @@ class MikrotikApiClient(
                 }
             }
 
+            val wasReconnect = lastCredentials != null
             lastCredentials = credentials.copy(
                 host = cleanHost,
                 port = cleanPort,
                 username = cleanUser
             )
+            if (wasReconnect) {
+                reconnectCount++
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             close()
