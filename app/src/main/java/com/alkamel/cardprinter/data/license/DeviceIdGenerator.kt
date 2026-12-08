@@ -2,16 +2,56 @@ package com.alkamel.cardprinter.data.license
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.provider.Settings
 import java.util.Locale
 
 /**
+ * مخزن دائم لحفظ معرّف الجهاز الفريد (`Device ID`) محلياً بحيث يبقى ثابتاً
+ * ولا يتغير عند تحديث التطبيق إلى نسخ جديدة.
+ */
+internal interface DeviceIdStore {
+    fun readSavedDeviceId(): String?
+    fun saveDeviceId(deviceId: String): Boolean
+}
+
+/**
+ * تنفيذ دائم عبر `SharedPreferences` في ملف مستقل لا يُمسح أثناء تحديث التطبيق
+ * ولا يتأثر بمسح حالة الترخيص أو إعادة التفعيل.
+ */
+internal class SharedPreferencesDeviceIdStore(
+    context: Context
+) : DeviceIdStore {
+
+    private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
+        PREFS_FILE_NAME,
+        Context.MODE_PRIVATE
+    )
+
+    override fun readSavedDeviceId(): String? {
+        return prefs.getString(KEY_PERSISTED_DEVICE_ID, null)
+    }
+
+    override fun saveDeviceId(deviceId: String): Boolean {
+        return prefs.edit()
+            .putString(KEY_PERSISTED_DEVICE_ID, deviceId)
+            .commit()
+    }
+
+    companion object {
+        const val PREFS_FILE_NAME: String = "alkamel_device_identity_v1"
+        const val KEY_PERSISTED_DEVICE_ID: String = "persisted_device_id"
+    }
+}
+
+/**
  * مولّد معرّف الجهاز الفريد والثابت (Device ID) الخاص بتطبيق «الكامل-طباعة الكروت».
  *
- * يعتمد على `Settings.Secure.ANDROID_ID` مدمجاً مع معرّف الحزمة الثابت
- * `com.alkamel.cardprinter` عبر تجزئة SHA-256 لإنتاج معرّف قصير ومقروء بصيغة:
- * `ALK-XXXX-XXXX-XXXX`
+ * يعتمد على `Settings.Secure.ANDROID_ID` مدمجاً مع اسم الحزمة (`packageName` / `com.alkamel.cardprinter`)
+ * عبر تجزئة SHA-256 لإنتاج معرّف قصير ومقروء بصيغة `ALK-XXXX-XXXX-XXXX`،
+ * ويُحفظ محلياً في مخزن دائم (`SharedPreferences`) حتى يُعاد استخدامه كما هو عند تحديث التطبيق
+ * دون إعادة توليده أو تغيير صيغته.
  */
 object DeviceIdGenerator {
 
@@ -25,27 +65,69 @@ object DeviceIdGenerator {
     )
 
     /**
-     * يولّد معرّف الجهاز الفريد والثابت على جهاز أندرويد بصيغة `ALK-XXXX-XXXX-XXXX`.
+     * يقرأ معرّف الجهاز المحفوظ مسبقاً على الجهاز كما هو دون تغيير،
+     * أو يولّده مرة واحدة من `ANDROID_ID` مع اسم الحزمة ويحفظه محلياً بشكل دائم
+     * بصيغة `ALK-XXXX-XXXX-XXXX`.
      */
     @SuppressLint("HardwareIds")
     fun getDeviceId(context: Context): String {
-        val rawAndroidId = runCatching {
-            Settings.Secure.getString(
-                context.applicationContext.contentResolver,
-                Settings.Secure.ANDROID_ID
-            )
-        }.getOrNull().orEmpty().trim()
+        val appContext = context.applicationContext
+        val store = SharedPreferencesDeviceIdStore(appContext)
+        val resolvedPackageName = appContext.packageName
+            .orEmpty()
+            .trim()
+            .ifEmpty { APP_PACKAGE_ID }
 
+        return resolveOrPersistDeviceId(
+            store = store,
+            rawAndroidIdProvider = {
+                Settings.Secure.getString(
+                    appContext.contentResolver,
+                    Settings.Secure.ANDROID_ID
+                ).orEmpty()
+            },
+            packageName = resolvedPackageName
+        )
+    }
+
+    /**
+     * يحسم معرّف الجهاز بشكل حتمي وآمن ضد التغيّر أثناء التحديثات:
+     * 1. إذا وُجد معرّف صالح محفوظ مسبقاً في المخزن الدائم يُعاد كما هو فوراً دون إعادة توليد.
+     * 2. وإلا يُولّد من مصدر النظام المعتمد (`ANDROID_ID`) مع اسم الحزمة ويُحفظ دائماً.
+     */
+    @Synchronized
+    internal fun resolveOrPersistDeviceId(
+        store: DeviceIdStore,
+        rawAndroidIdProvider: () -> String,
+        packageName: String = APP_PACKAGE_ID
+    ): String {
+        val saved = runCatching { store.readSavedDeviceId() }.getOrNull()?.trim()
+        if (!saved.isNullOrEmpty()) {
+            if (DEVICE_ID_REGEX.matches(saved)) {
+                return saved
+            }
+            if (isValidDeviceIdFormat(saved)) {
+                val normalized = normalizeDeviceId(saved)
+                runCatching { store.saveDeviceId(normalized) }
+                return normalized
+            }
+        }
+
+        val rawAndroidId = runCatching { rawAndroidIdProvider() }.getOrNull().orEmpty().trim()
         val stableSource = if (rawAndroidId.isNotEmpty()) {
             rawAndroidId
         } else {
             buildFallbackHardwareFingerprint()
         }
 
-        return generateDeviceIdFromRaw(
+        val effectivePackage = packageName.trim().ifEmpty { APP_PACKAGE_ID }
+        val generated = generateDeviceIdFromRaw(
             androidId = stableSource,
-            packageName = APP_PACKAGE_ID
+            packageName = effectivePackage
         )
+
+        runCatching { store.saveDeviceId(generated) }
+        return generated
     }
 
     /**

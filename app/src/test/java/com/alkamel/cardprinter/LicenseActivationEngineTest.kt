@@ -1,6 +1,7 @@
 package com.alkamel.cardprinter
 
 import com.alkamel.cardprinter.data.license.DeviceIdGenerator
+import com.alkamel.cardprinter.data.license.DeviceIdStore
 import com.alkamel.cardprinter.data.license.InvalidLicenseReason
 import com.alkamel.cardprinter.data.license.LicenseActivationVerifier
 import com.alkamel.cardprinter.data.license.LicenseDateUtils
@@ -55,6 +56,100 @@ class LicenseActivationEngineTest {
         // التحقق من تطبيع المعرّف عند إدخاله بدون شرطات أو بأحرف صغيرة
         val compact = id1.replace("-", "").lowercase(Locale.US)
         assertEquals(id1, DeviceIdGenerator.normalizeDeviceId(compact))
+    }
+
+    @Test
+    fun deviceIdGenerator_persistsAndReusesSavedIdAcrossAppUpdates_preservingLicenses() {
+        var savedValue: String? = null
+        val persistentStore = object : DeviceIdStore {
+            override fun readSavedDeviceId(): String? = savedValue
+            override fun saveDeviceId(deviceId: String): Boolean {
+                savedValue = deviceId
+                return true
+            }
+        }
+
+        // التشغيل الأول: يُستخرج المعرّف من ANDROID_ID مع اسم الحزمة ويُحفظ دائماً
+        var currentSystemAndroidId = "buyer-phone-android-id-001"
+        val firstLaunchId = DeviceIdGenerator.resolveOrPersistDeviceId(
+            store = persistentStore,
+            rawAndroidIdProvider = { currentSystemAndroidId },
+            packageName = DeviceIdGenerator.APP_PACKAGE_ID
+        )
+        assertEquals("ALK-PCRZ-EJCG-NF23", firstLaunchId)
+        assertEquals("ALK-PCRZ-EJCG-NF23", savedValue)
+
+        // تفعيل التطبيق بكود متوافق مع أداة البائع (alkamel-license-keygen.html)
+        val encryptedStore = InMemoryEncryptedLicenseStore()
+        val licenseManagerBeforeUpdate = LicenseManager(
+            deviceIdProvider = {
+                DeviceIdGenerator.resolveOrPersistDeviceId(
+                    store = persistentStore,
+                    rawAndroidIdProvider = { currentSystemAndroidId },
+                    packageName = DeviceIdGenerator.APP_PACKAGE_ID
+                )
+            },
+            storage = encryptedStore
+        )
+        val activation = licenseManagerBeforeUpdate.activate(
+            activationCode = "ALK-LT-L4VW-H3N5-VJLJ",
+            nowMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(activation is LicenseVerificationResult.Valid)
+
+        // محاكاة تحديث التطبيق مع تغيّر ANDROID_ID من النظام: يجب إعادة استخدام المعرّف المحفوظ كما هو
+        currentSystemAndroidId = "changed-android-id-after-update-999"
+        var providerInvoked = false
+        val afterUpdateId = DeviceIdGenerator.resolveOrPersistDeviceId(
+            store = persistentStore,
+            rawAndroidIdProvider = {
+                providerInvoked = true
+                currentSystemAndroidId
+            },
+            packageName = DeviceIdGenerator.APP_PACKAGE_ID
+        )
+        assertEquals(firstLaunchId, afterUpdateId)
+        assertFalse(providerInvoked)
+
+        // التحقق من بقاء الترخيص المحفوظ مفعّلاً 100% بعد التحديث
+        val licenseManagerAfterUpdate = LicenseManager(
+            deviceIdProvider = {
+                DeviceIdGenerator.resolveOrPersistDeviceId(
+                    store = persistentStore,
+                    rawAndroidIdProvider = { currentSystemAndroidId },
+                    packageName = DeviceIdGenerator.APP_PACKAGE_ID
+                )
+            },
+            storage = encryptedStore
+        )
+        val statusAfterUpdate = licenseManagerAfterUpdate.checkLicenseStatus(
+            nowMillis = utcMillis(2026, 12, 9),
+            timeZone = utcZone
+        )
+        assertTrue(statusAfterUpdate is LocalLicenseStatus.Active)
+        assertEquals(firstLaunchId, licenseManagerAfterUpdate.getDeviceId())
+
+        // إذا كان هناك معرّف محفوظ مسبقاً بصيغته القياسية يُعاد استخدامه كما هو دون إعادة توليد
+        savedValue = "ALK-Z92X-ZQJS-H7TE"
+        var regeneratedExisting = false
+        val reusedExistingId = DeviceIdGenerator.resolveOrPersistDeviceId(
+            store = persistentStore,
+            rawAndroidIdProvider = {
+                regeneratedExisting = true
+                "different-raw-id"
+            },
+            packageName = DeviceIdGenerator.APP_PACKAGE_ID
+        )
+        assertFalse(regeneratedExisting)
+        assertEquals("ALK-Z92X-ZQJS-H7TE", reusedExistingId)
+        val verifyExistingCode = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = "ALK-LT-R56E-ZKCH-66UD",
+            currentDeviceId = reusedExistingId,
+            currentDateMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(verifyExistingCode is LicenseVerificationResult.Valid)
     }
 
     @Test
