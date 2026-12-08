@@ -2,6 +2,7 @@ package com.alkamel.cardprinter.ui.printpreview
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.alkamel.cardprinter.data.local.entity.CardEntity
@@ -39,6 +40,8 @@ data class PrintPreviewUiState(
     val cardsToPrint: List<CardEntity> = emptyList(),
     val templates: List<CardTemplateEntity> = emptyList(),
     val activeTemplate: CardTemplateEntity = CardLayoutMetrics.sanitize(CardTemplateEntity(name = "قالب الكامل A4")),
+    val recipientStoreName: String = "",
+    val previewPdfFileName: String = PdfPrintEngine.buildPrintPdfFileName(storeName = null),
     val settings: AppSettingsState = AppSettingsState(),
     val currentPageIndex: Int = 0,
     val totalPages: Int = 1,
@@ -48,6 +51,8 @@ data class PrintPreviewUiState(
     val pdfCurrentPage: Int = 0,
     val pdfTotalPages: Int = 0,
     val lastGeneratedPdfFile: File? = null,
+    val lastSavedPdfLabel: String? = null,
+    val showFullZoomPreview: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null
 )
@@ -61,6 +66,7 @@ class PrintPreviewViewModel(
     val uiState: StateFlow<PrintPreviewUiState> = _uiState.asStateFlow()
 
     private var userManuallyPickedTemplateId: Long? = null
+    private var userManuallyEditedStoreName: Boolean = false
     private var previewRenderJob: Job? = null
     private var pdfGenerationJob: Job? = null
 
@@ -72,7 +78,7 @@ class PrintPreviewViewModel(
                 repository.observeAllCards(),
                 preferencesManager.settingsFlow
             ) { queue, templates, allCards, settings ->
-                QueueSnapshot(queue.cards, queue.template, templates, allCards, settings)
+                QueueSnapshot(queue.cards, queue.template, queue.recipientStoreName, templates, allCards, settings)
             }.collect { snap ->
                 val effectiveCards = if (snap.queuedCards.isNotEmpty()) {
                     snap.queuedCards
@@ -100,6 +106,18 @@ class PrintPreviewViewModel(
                             ?: current.activeTemplate
                     )
 
+                    val resolvedStore = if (userManuallyEditedStoreName) {
+                        current.recipientStoreName
+                    } else {
+                        snap.queuedStoreName.ifBlank { current.recipientStoreName }
+                    }
+                    val fallbackLabel = resolveFallbackLabel(effectiveCards, chosenTemplate)
+                    val previewName = PdfPrintEngine.buildPrintPdfFileName(
+                        storeName = resolvedStore,
+                        fallbackPackageOrTemplate = fallbackLabel,
+                        includeTime = false
+                    )
+
                     val perPage = (chosenTemplate.columnsPerPage.coerceIn(1, 6) * chosenTemplate.rowsPerPage.coerceIn(1, 30)).coerceAtLeast(1)
                     val pages = ceil(maxOf(1, effectiveCards.size).toDouble() / perPage).toInt()
                     val clampedPage = current.currentPageIndex.coerceIn(0, (pages - 1).coerceAtLeast(0))
@@ -107,6 +125,8 @@ class PrintPreviewViewModel(
                         cardsToPrint = effectiveCards,
                         templates = snap.templates,
                         activeTemplate = chosenTemplate,
+                        recipientStoreName = resolvedStore,
+                        previewPdfFileName = previewName,
                         settings = snap.settings,
                         totalPages = pages,
                         currentPageIndex = clampedPage
@@ -119,6 +139,37 @@ class PrintPreviewViewModel(
         }
     }
 
+    fun onRecipientStoreNameChange(value: String) {
+        userManuallyEditedStoreName = true
+        val cleaned = value.take(60)
+        var nextState: PrintPreviewUiState? = null
+        _uiState.update { current ->
+            val fallbackLabel = resolveFallbackLabel(current.cardsToPrint, current.activeTemplate)
+            val previewName = PdfPrintEngine.buildPrintPdfFileName(
+                storeName = cleaned,
+                fallbackPackageOrTemplate = fallbackLabel,
+                includeTime = false
+            )
+            val updated = current.copy(
+                recipientStoreName = cleaned,
+                previewPdfFileName = previewName
+            )
+            nextState = updated
+            updated
+        }
+        nextState?.let { scheduleA4PreviewRender(it) }
+    }
+
+    fun currentPrintJobName(): String {
+        val state = _uiState.value
+        val fallbackLabel = resolveFallbackLabel(state.cardsToPrint, state.activeTemplate)
+        return PdfPrintEngine.buildPrintPdfFileName(
+            storeName = state.recipientStoreName,
+            fallbackPackageOrTemplate = fallbackLabel,
+            includeTime = false
+        ).removeSuffix(".pdf")
+    }
+
     fun selectTemplate(template: CardTemplateEntity) {
         val safe = CardLayoutMetrics.sanitize(template)
         userManuallyPickedTemplateId = safe.id
@@ -126,8 +177,15 @@ class PrintPreviewViewModel(
         _uiState.update { current ->
             val perPage = (safe.columnsPerPage.coerceIn(1, 6) * safe.rowsPerPage.coerceIn(1, 30)).coerceAtLeast(1)
             val pages = ceil(maxOf(1, current.cardsToPrint.size).toDouble() / perPage).toInt()
+            val fallbackLabel = resolveFallbackLabel(current.cardsToPrint, safe)
+            val previewName = PdfPrintEngine.buildPrintPdfFileName(
+                storeName = current.recipientStoreName,
+                fallbackPackageOrTemplate = fallbackLabel,
+                includeTime = false
+            )
             val updated = current.copy(
                 activeTemplate = safe,
+                previewPdfFileName = previewName,
                 totalPages = pages,
                 currentPageIndex = 0
             )
@@ -163,6 +221,20 @@ class PrintPreviewViewModel(
 
     fun clearMessages() = _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
 
+    fun openFullZoomPreview() = _uiState.update { it.copy(showFullZoomPreview = true) }
+
+    fun closeFullZoomPreview() = _uiState.update { it.copy(showFullZoomPreview = false) }
+
+    private fun resolveFallbackLabel(cards: List<CardEntity>, template: CardTemplateEntity): String {
+        val cardPkg = cards.firstOrNull()?.packageName?.trim().orEmpty()
+        if (cardPkg.isNotBlank() && cardPkg != "الكل") return cardPkg
+        val tplPkg = template.packageName.trim()
+        if (tplPkg.isNotBlank() && tplPkg != "الكل") return tplPkg
+        val tplName = template.name.trim()
+        if (tplName.isNotBlank()) return tplName
+        return PdfPrintEngine.DEFAULT_FALLBACK_FILE_BASE
+    }
+
     /**
      * Renders the exact ISO A4 page preview using the identical CardBitmapRenderer.renderA4PageBitmap
      * engine used by PdfPrintEngine so on-screen preview and exported PDF match 100%.
@@ -188,14 +260,17 @@ class PrintPreviewViewModel(
                         state.cardsToPrint.subList(startIdx, minOf(startIdx + perPage, state.cardsToPrint.size))
                     }
                     val dateStr = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date())
+                    val storeSuffix = state.recipientStoreName.trim().takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
                     val pkgSuffix = if (tpl.packageName == "الكل") "" else " • ${tpl.packageName}"
                     CardBitmapRenderer.renderA4PageBitmap(
                         cardsOnPage = slice,
                         template = tpl,
-                        headerTitle = "الكامل-طباعة الكروت • ${tpl.name}$pkgSuffix (${state.cardsToPrint.size} كرت)",
+                        headerTitle = "الكامل-طباعة الكروت$storeSuffix • ${tpl.name}$pkgSuffix (${state.cardsToPrint.size} كرت)",
                         headerMeta = "A4 • صفحة ${state.currentPageIndex + 1}/${state.totalPages}  |  $dateStr",
                         showCutGuides = state.settings.showCutGuidesOnA4,
-                        showPageHeader = state.settings.showHeaderOnA4
+                        showPageHeader = state.settings.showHeaderOnA4,
+                        pageWidthPx = 1428,
+                        pageHeightPx = 2020
                     )
                 }
                 _uiState.update { it.copy(previewPageBitmap = rendered, isRenderingPreview = false) }
@@ -230,6 +305,7 @@ class PrintPreviewViewModel(
         val safeTemplate = CardLayoutMetrics.sanitize(state.activeTemplate)
         val perPage = (safeTemplate.columnsPerPage.coerceIn(1, 6) * safeTemplate.rowsPerPage.coerceIn(1, 30)).coerceAtLeast(1)
         val estimatedPages = ceil(state.cardsToPrint.size.toDouble() / perPage).toInt().coerceAtLeast(1)
+        val fallbackLabel = resolveFallbackLabel(state.cardsToPrint, safeTemplate)
 
         pdfGenerationJob = viewModelScope.launch {
             _uiState.update {
@@ -248,6 +324,8 @@ class PrintPreviewViewModel(
                     title = "الكامل-طباعة الكروت",
                     showCutGuides = state.settings.showCutGuidesOnA4,
                     showPageHeader = state.settings.showHeaderOnA4,
+                    storeName = state.recipientStoreName.trim(),
+                    fallbackLabel = fallbackLabel,
                     onProgress = { currentPage, totalPages ->
                         _uiState.update {
                             it.copy(
@@ -269,7 +347,7 @@ class PrintPreviewViewModel(
                                 pdfCurrentPage = 0,
                                 pdfTotalPages = 0,
                                 lastGeneratedPdfFile = result.file,
-                                statusMessage = "تم تجهيز ملف الطباعة A4 لـ ${state.cardsToPrint.size} كرت ($estimatedPages صفحة) بنجاح."
+                                statusMessage = "تم تجهيز ملف ${result.file.name} (${state.cardsToPrint.size} كرت • $estimatedPages صفحة) بنجاح."
                             )
                         }
                         onPdfReady(result.file)
@@ -296,6 +374,41 @@ class PrintPreviewViewModel(
                 }
             } finally {
                 pdfGenerationJob = null
+            }
+        }
+    }
+
+    /**
+     * Generates the full multi-page A4 PDF, permanently saves it into device Downloads/AlkamelCards
+     * named `{storeName}_{yyyy-MM-dd}.pdf`, and opens it immediately so the user can inspect or access it anytime.
+     */
+    fun generateSaveToDownloadsAndOpenA4(
+        context: Context,
+        onOpenPdfUri: (Uri) -> Unit
+    ) {
+        generateAndPrintA4(context = context, launchDirectPrint = false) { pdfFile ->
+            val current = _uiState.value
+            val fallbackLabel = resolveFallbackLabel(current.cardsToPrint, current.activeTemplate)
+            viewModelScope.launch {
+                val saveRes = PdfPrintEngine.savePdfToDeviceDownloads(
+                    context = context,
+                    sourcePdfFile = pdfFile,
+                    storeName = current.recipientStoreName.trim(),
+                    fallbackLabel = fallbackLabel
+                )
+                saveRes.onSuccess { saved ->
+                    _uiState.update {
+                        it.copy(
+                            lastSavedPdfLabel = saved.locationLabel,
+                            statusMessage = "تم حفظ الملف (${saved.displayName}) في الذاكرة وجاري فتحه للمعاينة."
+                        )
+                    }
+                    onOpenPdfUri(saved.uri)
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(errorMessage = err.localizedMessage ?: "تعذر حفظ ملف PDF في الذاكرة.")
+                    }
+                }
             }
         }
     }
@@ -333,6 +446,7 @@ class PrintPreviewViewModel(
     private data class QueueSnapshot(
         val queuedCards: List<CardEntity>,
         val queuedTemplate: CardTemplateEntity?,
+        val queuedStoreName: String,
         val templates: List<CardTemplateEntity>,
         val allCards: List<CardEntity>,
         val settings: AppSettingsState

@@ -6,4 +6,7 @@
     <files-path
         name="card_templates"
         path="card_templates/" />
+    <external-files-path
+        name="saved_pdfs"
+        path="." />
 </paths>

@@ -159,6 +159,23 @@ fun CardGenerationScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
+                        // Optional Grocery Store / Distributor Name (used to name exported print PDF files)
+                        OutlinedTextField(
+                            value = state.storeNameInput,
+                            onValueChange = viewModel::onStoreNameChange,
+                            label = { Text("اسم البقالة / الجهة (اختياري — لتسمية ملف PDF)") },
+                            placeholder = { Text("مثال: بقالة الأمل") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = ext.inputContainer,
+                                unfocusedContainerColor = ext.inputContainer,
+                                focusedTextColor = ext.inputText,
+                                unfocusedTextColor = ext.inputText
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
                         // 2x2 Radio Options
                         Row(
                             modifier = Modifier.fillMaxWidth(),

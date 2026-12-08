@@ -11,6 +11,8 @@ import com.alkamel.cardprinter.data.local.entity.CardPackageEntity
 import com.alkamel.cardprinter.data.local.entity.CardTemplateEntity
 import com.alkamel.cardprinter.data.printing.CardBitmapRenderer
 import com.alkamel.cardprinter.data.printing.CardLayoutMetrics
+import com.alkamel.cardprinter.data.printing.PdfPrintEngine
+import com.alkamel.cardprinter.data.printing.PdfResult
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
 import com.alkamel.cardprinter.ui.components.DesignerElement
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +31,42 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToInt
 
+enum class DesignerTab {
+    EDITOR,
+    SAVED_TEMPLATES
+}
+
+/**
+ * Determines the primary-key ID to use when saving [candidate] so creating a template for another
+ * package or with a distinct name/image NEVER cancels or overwrites an existing saved template.
+ */
+internal fun resolveTemplateIdForSave(
+    candidate: CardTemplateEntity,
+    existingTemplates: List<CardTemplateEntity>,
+    forceSaveAsNew: Boolean = false
+): Long {
+    if (forceSaveAsNew || candidate.id <= 0L) return 0L
+    val existing = existingTemplates.firstOrNull { it.id == candidate.id } ?: return 0L
+
+    val oldPkg = existing.packageName.trim().ifBlank { "الكل" }
+    val newPkg = candidate.packageName.trim().ifBlank { "الكل" }
+    val oldName = existing.name.trim()
+    val newName = candidate.name.trim()
+    val packageChangedToAnotherSpecific = oldPkg != "الكل" && !oldPkg.equals(newPkg, ignoreCase = true)
+    val switchedFromAllToSpecificWithNewName = oldPkg == "الكل" && newPkg != "الكل" && !oldName.equals(newName, ignoreCase = true)
+    val renamedWithNewBackground = !oldName.equals(newName, ignoreCase = true) &&
+        !candidate.backgroundImagePath.isNullOrBlank() &&
+        candidate.backgroundImagePath != existing.backgroundImagePath
+
+    return if (packageChangedToAnotherSpecific || switchedFromAllToSpecificWithNewName || renamedWithNewBackground) {
+        0L
+    } else {
+        existing.id
+    }
+}
+
 data class CardDesignerUiState(
+    val activeTab: DesignerTab = DesignerTab.EDITOR,
     val templates: List<CardTemplateEntity> = emptyList(),
     val packages: List<CardPackageEntity> = emptyList(),
     val activeTemplate: CardTemplateEntity = CardLayoutMetrics.sanitize(CardTemplateEntity(name = "قالب الكامل A4")),
@@ -39,8 +76,11 @@ data class CardDesignerUiState(
     val rowsInput: String = "17",
     val cardsPerA4Page: Int = 68,
     val showA4PreviewDialog: Boolean = false,
+    val previewTemplate: CardTemplateEntity? = null,
     val a4PreviewBitmap: Bitmap? = null,
     val isRenderingA4Preview: Boolean = false,
+    val isExportingPreviewPdf: Boolean = false,
+    val lastSavedPreviewPdfLabel: String? = null,
     val selectedElement: DesignerElement = DesignerElement.USERNAME,
     val statusMessage: String? = null,
     val errorMessage: String? = null
@@ -49,6 +89,12 @@ data class CardDesignerUiState(
 class CardDesignerViewModel(
     private val repository: CardPrinterRepository
 ) : ViewModel() {
+
+    companion object {
+        // High-resolution A4 preview dimensions (exact ISO 210:297 ratio) so 500% zoom stays razor-sharp
+        private const val HIGH_RES_PREVIEW_W = 1428
+        private const val HIGH_RES_PREVIEW_H = 2020
+    }
 
     private val _uiState = MutableStateFlow(CardDesignerUiState())
     val uiState: StateFlow<CardDesignerUiState> = _uiState.asStateFlow()
@@ -66,7 +112,6 @@ class CardDesignerViewModel(
                 _uiState.update { current ->
                     if (!hasInitializedFromDb && templates.isNotEmpty()) {
                         hasInitializedFromDb = true
-                        // Load the most recently saved template so edits persist across sessions
                         val initial = CardLayoutMetrics.sanitize(templates.maxByOrNull { it.updatedAt } ?: templates.first())
                         current.copy(
                             templates = templates,
@@ -86,6 +131,10 @@ class CardDesignerViewModel(
         }
     }
 
+    fun selectTab(tab: DesignerTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+    }
+
     fun selectTemplate(template: CardTemplateEntity) {
         val safe = CardLayoutMetrics.sanitize(template)
         _uiState.update {
@@ -96,6 +145,28 @@ class CardDesignerViewModel(
                 columnsInput = safe.columnsPerPage.toString(),
                 rowsInput = safe.rowsPerPage.toString(),
                 cardsPerA4Page = safe.columnsPerPage * safe.rowsPerPage
+            )
+        }
+    }
+
+    fun editTemplateInDesigner(template: CardTemplateEntity) {
+        selectTemplate(template)
+        _uiState.update { it.copy(activeTab = DesignerTab.EDITOR) }
+    }
+
+    fun duplicateTemplateAsNew(template: CardTemplateEntity) {
+        val base = CardLayoutMetrics.sanitize(template)
+        val clone = base.copy(
+            id = 0L,
+            name = "${base.name.trim()} (جديد)",
+            isDefault = false,
+            updatedAt = System.currentTimeMillis()
+        )
+        selectTemplate(clone)
+        _uiState.update {
+            it.copy(
+                activeTab = DesignerTab.EDITOR,
+                statusMessage = "تم إنشاء نسخة جديدة للتعديل دون المساس بالقالب السابق (${base.name})."
             )
         }
     }
@@ -130,6 +201,12 @@ class CardDesignerViewModel(
             )
         )
         selectTemplate(fresh)
+        _uiState.update {
+            it.copy(
+                activeTab = DesignerTab.EDITOR,
+                statusMessage = "تم فتح قالب جديد مستقل — اختر الباقة والصورة ثم اضغط حفظ."
+            )
+        }
     }
 
     fun onTemplateNameChange(value: String) = updateTemplate { it.copy(name = value) }
@@ -160,10 +237,6 @@ class CardDesignerViewModel(
         _uiState.update { it.copy(statusMessage = "تمت إعادة ضبط موقع رقم الكرت والعناصر إلى المنتصف.") }
     }
 
-    /**
-     * Automatically recalculates fitting columns & total cards per A4 page immediately
-     * whenever the user changes card width.
-     */
     fun onWidthChange(value: String) {
         val filtered = value.filter { it.isDigit() }.take(4)
         val parsed = filtered.toFloatOrNull()?.coerceIn(60f, 500f)
@@ -195,10 +268,6 @@ class CardDesignerViewModel(
         }
     }
 
-    /**
-     * Automatically recalculates fitting full-width rows & total cards per A4 page immediately
-     * whenever the user changes card height.
-     */
     fun onHeightChange(value: String) {
         val filtered = value.filter { it.isDigit() }.take(4)
         val parsed = filtered.toFloatOrNull()?.coerceIn(30f, 300f)
@@ -274,8 +343,20 @@ class CardDesignerViewModel(
     }
 
     fun openFullA4Preview() {
-        val tpl = CardLayoutMetrics.sanitize(_uiState.value.activeTemplate)
-        _uiState.update { it.copy(showA4PreviewDialog = true, isRenderingA4Preview = true) }
+        openFullA4PreviewFor(_uiState.value.activeTemplate)
+    }
+
+    fun openFullA4PreviewFor(template: CardTemplateEntity) {
+        val tpl = CardLayoutMetrics.sanitize(template)
+        _uiState.update {
+            it.copy(
+                showA4PreviewDialog = true,
+                previewTemplate = tpl,
+                isRenderingA4Preview = true,
+                a4PreviewBitmap = null,
+                lastSavedPreviewPdfLabel = null
+            )
+        }
         viewModelScope.launch {
             val rendered = withContext(Dispatchers.Default) {
                 val perPage = (tpl.columnsPerPage * tpl.rowsPerPage).coerceAtLeast(1)
@@ -294,7 +375,9 @@ class CardDesignerViewModel(
                     headerTitle = "الكامل-طباعة الكروت • ${tpl.name}$pkgSuffix ($perPage كرت)",
                     headerMeta = "A4 • صفحة 1/1  |  $dateStr",
                     showCutGuides = true,
-                    showPageHeader = true
+                    showPageHeader = true,
+                    pageWidthPx = HIGH_RES_PREVIEW_W,
+                    pageHeightPx = HIGH_RES_PREVIEW_H
                 )
             }
             _uiState.update {
@@ -307,7 +390,85 @@ class CardDesignerViewModel(
     }
 
     fun closeFullA4Preview() {
-        _uiState.update { it.copy(showA4PreviewDialog = false) }
+        _uiState.update { it.copy(showA4PreviewDialog = false, previewTemplate = null) }
+    }
+
+    /**
+     * Generates the exact 1-page A4 sample PDF matching the Full A4 Preview, saves it permanently
+     * into device storage (Downloads/AlkamelCards), and optionally opens it immediately for viewing.
+     */
+    fun exportAndSavePreviewPdf(
+        context: Context,
+        openImmediately: Boolean,
+        onOpenPdfUri: (Uri) -> Unit = {},
+        onSharePdfFile: ((File) -> Unit)? = null
+    ) {
+        if (_uiState.value.isExportingPreviewPdf) return
+        val tpl = CardLayoutMetrics.sanitize(_uiState.value.previewTemplate ?: _uiState.value.activeTemplate)
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExportingPreviewPdf = true, errorMessage = null) }
+            val perPage = (tpl.columnsPerPage * tpl.rowsPerPage).coerceAtLeast(1)
+            val sampleCards = List(perPage) {
+                CardEntity(
+                    username = "15650109767",
+                    password = "4821",
+                    packageName = tpl.packageName
+                )
+            }
+            val fallbackLabel = tpl.packageName.takeIf { it.isNotBlank() && it != "الكل" } ?: tpl.name
+            val pdfRes = PdfPrintEngine.generateCardsGridPdf(
+                context = context,
+                cards = sampleCards,
+                template = tpl,
+                title = "الكامل-طباعة الكروت",
+                showCutGuides = true,
+                showPageHeader = true,
+                fallbackLabel = fallbackLabel
+            )
+            when (pdfRes) {
+                is PdfResult.Error -> {
+                    _uiState.update {
+                        it.copy(isExportingPreviewPdf = false, errorMessage = pdfRes.message)
+                    }
+                }
+                is PdfResult.Success -> {
+                    if (onSharePdfFile != null) {
+                        _uiState.update {
+                            it.copy(
+                                isExportingPreviewPdf = false,
+                                statusMessage = "تم تجهيز ملف المعاينة PDF (${pdfRes.file.name}) للمشاركة."
+                            )
+                        }
+                        onSharePdfFile(pdfRes.file)
+                    } else {
+                        val saveRes = PdfPrintEngine.savePdfToDeviceDownloads(
+                            context = context,
+                            sourcePdfFile = pdfRes.file,
+                            fallbackLabel = fallbackLabel
+                        )
+                        saveRes.onSuccess { saved ->
+                            _uiState.update {
+                                it.copy(
+                                    isExportingPreviewPdf = false,
+                                    lastSavedPreviewPdfLabel = saved.locationLabel,
+                                    statusMessage = "تم حفظ ملف PDF في الذاكرة: ${saved.locationLabel}"
+                                )
+                            }
+                            if (openImmediately) {
+                                onOpenPdfUri(saved.uri)
+                            }
+                        }.onFailure { err ->
+                            _uiState.update {
+                                it.copy(
+                                    isExportingPreviewPdf = false,
+                                    errorMessage = err.localizedMessage ?: "تعذر حفظ ملف PDF في ذاكرة الجهاز."
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun onToggleShowUsername(show: Boolean) = updateTemplate { it.copy(showUsername = show) }
@@ -348,11 +509,6 @@ class CardDesignerViewModel(
         val naturalHeight: Int
     )
 
-    /**
-     * Copies the picked image into an independent UUID-named file dedicated exclusively
-     * to the active template and automatically matches the card's height/aspect ratio
-     * to the image's real natural aspect ratio so the artwork never stretches or distorts.
-     */
     fun copyPickedBackgroundImage(context: Context, uri: Uri) {
         viewModelScope.launch {
             val saved = withContext(Dispatchers.IO) {
@@ -396,7 +552,6 @@ class CardDesignerViewModel(
                 val wasDefaultWhite = current.textColorHex.equals("#FFFFFF", ignoreCase = true)
                 val autoSwitchToDark = hadNoBackgroundBefore && wasDefaultWhite
 
-                // Automatically adapt cardHeight to preserve the exact natural aspect ratio of the picked image
                 val nextW = current.cardWidth.coerceIn(60f, 500f)
                 val nextH = if (saved.naturalWidth > 0 && saved.naturalHeight > 0) {
                     (nextW * saved.naturalHeight.toFloat() / saved.naturalWidth.toFloat())
@@ -443,23 +598,47 @@ class CardDesignerViewModel(
     }
 
     fun saveActiveTemplate() {
+        saveActiveTemplateInternal(forceSaveAsNew = false)
+    }
+
+    fun saveAsNewTemplate() {
+        saveActiveTemplateInternal(forceSaveAsNew = true)
+    }
+
+    private fun saveActiveTemplateInternal(forceSaveAsNew: Boolean) {
         val raw = _uiState.value.activeTemplate
         if (raw.name.isBlank()) {
             _uiState.update { it.copy(errorMessage = "يرجى إدخال اسم القالب أولاً.") }
             return
         }
-        viewModelScope.launch {
-            val sanitized = CardLayoutMetrics.sanitize(
-                raw.copy(
-                    name = raw.name.trim(),
-                    packageName = raw.packageName.trim().ifBlank { "الكل" },
-                    updatedAt = System.currentTimeMillis()
-                )
+        val existingTemplates = _uiState.value.templates
+        val cleanedCandidate = CardLayoutMetrics.sanitize(
+            raw.copy(
+                name = raw.name.trim(),
+                packageName = raw.packageName.trim().ifBlank { "الكل" },
+                updatedAt = System.currentTimeMillis()
             )
+        )
+        val targetId = resolveTemplateIdForSave(
+            candidate = cleanedCandidate,
+            existingTemplates = existingTemplates,
+            forceSaveAsNew = forceSaveAsNew
+        )
+        val createdIndependentNew = targetId == 0L && raw.id > 0L
+        val toPersist = cleanedCandidate.copy(
+            id = targetId,
+            isDefault = if (targetId == 0L) false else cleanedCandidate.isDefault
+        )
 
-            repository.saveTemplate(sanitized)
+        viewModelScope.launch {
+            repository.saveTemplate(toPersist)
                 .onSuccess { newId ->
-                    val persisted = sanitized.copy(id = if (sanitized.id == 0L) newId else sanitized.id)
+                    val persisted = toPersist.copy(id = if (toPersist.id == 0L) newId else toPersist.id)
+                    val msg = when {
+                        forceSaveAsNew -> "تم حفظ قالب جديد (${persisted.name}) لباقة (${persisted.packageName}) مع الإبقاء على القالب السابق محفوظاً."
+                        createdIndependentNew -> "تم حفظ (${persisted.name}) كقالب مستقل لباقة (${persisted.packageName}) دون إلغاء أو استبدال القالب السابق."
+                        else -> "تم حفظ قالب (${persisted.name}) لباقة (${persisted.packageName}) بكامل الإحداثيات والصورة بنجاح."
+                    }
                     _uiState.update {
                         it.copy(
                             activeTemplate = persisted,
@@ -468,7 +647,7 @@ class CardDesignerViewModel(
                             columnsInput = persisted.columnsPerPage.toString(),
                             rowsInput = persisted.rowsPerPage.toString(),
                             cardsPerA4Page = persisted.columnsPerPage * persisted.rowsPerPage,
-                            statusMessage = "تم حفظ قالب (${persisted.name}) لباقة (${persisted.packageName}) بكامل الإحداثيات والصورة بنجاح."
+                            statusMessage = msg
                         )
                     }
                 }
@@ -479,19 +658,22 @@ class CardDesignerViewModel(
     }
 
     fun deleteActiveTemplate() {
-        val current = _uiState.value.activeTemplate
+        deleteTemplateByEntity(_uiState.value.activeTemplate)
+    }
+
+    fun deleteTemplateByEntity(target: CardTemplateEntity) {
         val allTemplates = _uiState.value.templates
-        if (current.id == 0L) {
+        if (target.id == 0L) {
             createNewBlankTemplate()
             return
         }
         viewModelScope.launch {
-            val imagePathToCheck = current.backgroundImagePath
-            repository.deleteTemplate(current)
+            val imagePathToCheck = target.backgroundImagePath
+            repository.deleteTemplate(target)
                 .onSuccess {
                     if (!imagePathToCheck.isNullOrBlank()) {
                         val stillReferenced = allTemplates.any {
-                            it.id != current.id && it.backgroundImagePath == imagePathToCheck
+                            it.id != target.id && it.backgroundImagePath == imagePathToCheck
                         }
                         if (!stillReferenced) {
                             withContext(Dispatchers.IO) {
@@ -499,12 +681,15 @@ class CardDesignerViewModel(
                             }
                         }
                     }
-                    val remaining = allTemplates.filter { it.id != current.id }
-                    _uiState.update { it.copy(statusMessage = "تم حذف القالب (${current.name}).") }
-                    if (remaining.isNotEmpty()) {
-                        selectTemplate(remaining.first())
-                    } else {
-                        createNewBlankTemplate()
+                    val remaining = allTemplates.filter { it.id != target.id }
+                    val deletingActive = _uiState.value.activeTemplate.id == target.id
+                    _uiState.update { it.copy(statusMessage = "تم حذف القالب (${target.name}).") }
+                    if (deletingActive) {
+                        if (remaining.isNotEmpty()) {
+                            selectTemplate(remaining.first())
+                        } else {
+                            createNewBlankTemplate()
+                        }
                     }
                 }
                 .onFailure { err ->

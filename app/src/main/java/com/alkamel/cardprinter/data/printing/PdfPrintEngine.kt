@@ -1,6 +1,7 @@
 package com.alkamel.cardprinter.data.printing
 
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -10,9 +11,12 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.print.PageRange
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
@@ -39,10 +43,63 @@ sealed class PdfResult {
     data class Error(val message: String) : PdfResult()
 }
 
+data class SavedPdfOutput(
+    val uri: Uri,
+    val displayName: String,
+    val locationLabel: String
+)
+
 object PdfPrintEngine {
 
     private const val A4_W = CardLayoutMetrics.A4_PDF_WIDTH
     private const val A4_H = CardLayoutMetrics.A4_PDF_HEIGHT
+    const val DEFAULT_FALLBACK_FILE_BASE = "يوزر_منجر"
+
+    /**
+     * Sanitizes a store, package, or template label into a clean filesystem-safe segment
+     * preserving Arabic/Latin letters, digits, and hyphens while collapsing whitespace and
+     * removing illegal filename characters (/, \, :, *, ?, ", <, >, |, etc.).
+     */
+    fun sanitizeFileNameSegment(raw: String?, maxLength: Int = 48): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return ""
+        val sanitized = trimmed
+            .replace(Regex("""[^\p{L}\p{N}-]+"""), "_")
+            .replace(Regex("""_+"""), "_")
+            .trim('_', '-')
+        if (sanitized.isBlank()) return ""
+        return sanitized.take(maxLength).trim('_', '-')
+    }
+
+    /**
+     * Builds a clean print PDF filename starting with the grocery store / distributor name
+     * followed by the print date (e.g. `بقالة_الأمل_2026-12-08.pdf`, or with time suffix
+     * `بقالة_الأمل_2026-12-08_14-35-12.pdf` when needed to avoid collisions).
+     * Falls back cleanly to package/template name or `يوزر_منجر` when no store name is specified.
+     */
+    fun buildPrintPdfFileName(
+        storeName: String?,
+        fallbackPackageOrTemplate: String? = null,
+        printDateMillis: Long = System.currentTimeMillis(),
+        includeTime: Boolean = false
+    ): String {
+        val safeStore = sanitizeFileNameSegment(storeName)
+        val rawFallback = fallbackPackageOrTemplate?.trim().orEmpty()
+        val safeFallback = if (rawFallback == "الكل") "" else sanitizeFileNameSegment(rawFallback)
+        val base = when {
+            safeStore.isNotBlank() -> safeStore
+            safeFallback.isNotBlank() -> safeFallback
+            else -> DEFAULT_FALLBACK_FILE_BASE
+        }
+        val date = Date(printDateMillis)
+        val datePart = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(date)
+        return if (includeTime) {
+            val timePart = SimpleDateFormat("HH-mm-ss", Locale.US).format(date)
+            "${base}_${datePart}_${timePart}.pdf"
+        } else {
+            "${base}_${datePart}.pdf"
+        }
+    }
 
     suspend fun generateCardsGridPdf(
         context: Context,
@@ -51,6 +108,8 @@ object PdfPrintEngine {
         title: String = "الكامل-طباعة الكروت",
         showCutGuides: Boolean = true,
         showPageHeader: Boolean = true,
+        storeName: String? = null,
+        fallbackLabel: String? = null,
         onProgress: (currentPage: Int, totalPages: Int) -> Unit = { _, _ -> }
     ): PdfResult = withContext(Dispatchers.IO) {
         if (cards.isEmpty()) return@withContext PdfResult.Error("لا توجد كروت لتوليد ملف PDF A4.")
@@ -62,7 +121,10 @@ object PdfPrintEngine {
         val doc = PdfDocument()
         val preloadedBg = CardBitmapRenderer.decodeBackgroundBitmap(safeTemplate)
         try {
-            val dateStr = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date())
+            val nowMillis = System.currentTimeMillis()
+            val dateStr = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date(nowMillis))
+            val cleanStoreTitle = storeName?.trim().orEmpty()
+            val storeSuffix = if (cleanStoreTitle.isNotBlank()) " • $cleanStoreTitle" else ""
             val pkgSuffix = if (safeTemplate.packageName == "الكل") "" else " • ${safeTemplate.packageName}"
 
             for (p in 0 until pages) {
@@ -76,7 +138,7 @@ object PdfPrintEngine {
                     pageHeight = A4_H.toFloat(),
                     cardsOnPage = slice,
                     template = safeTemplate,
-                    headerTitle = "$title • ${safeTemplate.name}$pkgSuffix (${cards.size} كرت)",
+                    headerTitle = "$title$storeSuffix • ${safeTemplate.name}$pkgSuffix (${cards.size} كرت)",
                     headerMeta = "A4 • صفحة ${p + 1}/$pages  |  $dateStr",
                     showCutGuides = showCutGuides,
                     showPageHeader = showPageHeader,
@@ -85,7 +147,17 @@ object PdfPrintEngine {
                 doc.finishPage(page)
             }
             coroutineContext.ensureActive()
-            saveDocument(context, doc, "alkamel_a4_cards")
+            val resolvedFallback = fallbackLabel?.takeIf { it.isNotBlank() && it != "الكل" }
+                ?: cards.firstOrNull()?.packageName?.takeIf { it.isNotBlank() && it != "الكل" }
+                ?: safeTemplate.packageName.takeIf { it.isNotBlank() && it != "الكل" }
+                ?: safeTemplate.name
+            saveNamedDocument(
+                context = context,
+                doc = doc,
+                storeName = storeName,
+                fallbackLabel = resolvedFallback,
+                timestampMillis = nowMillis
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (_: OutOfMemoryError) {
@@ -185,7 +257,7 @@ object PdfPrintEngine {
                 doc.finishPage(page)
             }
             coroutineContext.ensureActive()
-            saveDocument(context, doc, "alkamel_a4_sales_report")
+            saveDocument(context, doc, "تقرير_المبيعات")
         } catch (e: CancellationException) {
             throw e
         } catch (_: OutOfMemoryError) {
@@ -209,7 +281,8 @@ object PdfPrintEngine {
             .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
             .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
             .build()
-        printManager.print(jobName, PdfFilePrintDocumentAdapter(pdfFile, jobName), attributes)
+        val cleanJobName = jobName.trim().ifBlank { "الكامل-طباعة الكروت A4" }
+        printManager.print(cleanJobName, PdfFilePrintDocumentAdapter(pdfFile, cleanJobName), attributes)
         return true
     }
 
@@ -228,6 +301,10 @@ object PdfPrintEngine {
 
     fun createOpenPdfIntent(context: Context, file: File): Intent {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        return createOpenPdfUriIntent(uri)
+    }
+
+    fun createOpenPdfUriIntent(uri: Uri): Intent {
         return Intent.createChooser(
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/pdf")
@@ -237,10 +314,167 @@ object PdfPrintEngine {
         )
     }
 
+    /**
+     * Permanently saves [sourcePdfFile] into device storage (`Downloads/AlkamelCards` on Android 10+,
+     * or app external Downloads folder on Android 7-9 without needing legacy storage permissions)
+     * named `{storeName}_{yyyy-MM-dd}.pdf` (appending time automatically if a file with the same
+     * name already exists to prevent overwriting), and returns a directly openable content Uri.
+     */
+    suspend fun savePdfToDeviceDownloads(
+        context: Context,
+        sourcePdfFile: File,
+        desiredNamePrefix: String = DEFAULT_FALLBACK_FILE_BASE,
+        storeName: String? = null,
+        fallbackLabel: String? = null
+    ): Result<SavedPdfOutput> = withContext(Dispatchers.IO) {
+        try {
+            if (!sourcePdfFile.exists() || sourcePdfFile.length() <= 0L) {
+                return@withContext Result.failure(IllegalStateException("ملف PDF غير موجود للحفظ."))
+            }
+            val nowMillis = System.currentTimeMillis()
+            val effectiveFallback = fallbackLabel?.takeIf { it.isNotBlank() && it != "الكل" }
+                ?: desiredNamePrefix.takeIf { it.isNotBlank() && it != "alkamel_a4_cards" }
+            val primaryName = buildPrintPdfFileName(
+                storeName = storeName,
+                fallbackPackageOrTemplate = effectiveFallback,
+                printDateMillis = nowMillis,
+                includeTime = false
+            )
+            val uniqueWithTimeName = buildPrintPdfFileName(
+                storeName = storeName,
+                fallbackPackageOrTemplate = effectiveFallback,
+                printDateMillis = nowMillis,
+                includeTime = true
+            )
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val targetRelativePath = "${Environment.DIRECTORY_DOWNLOADS}/AlkamelCards"
+                val fileName = if (mediaStoreDownloadExists(resolver, primaryName, targetRelativePath)) {
+                    uniqueWithTimeName
+                } else {
+                    primaryName
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                    put(MediaStore.Downloads.RELATIVE_PATH, targetRelativePath)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return@withContext Result.failure(IllegalStateException("تعذر إنشاء ملف PDF داخل مجلد التنزيلات."))
+                try {
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        FileInputStream(sourcePdfFile).use { inp ->
+                            inp.copyTo(out)
+                            out.flush()
+                        }
+                    } ?: throw IllegalStateException("تعذر الكتابة إلى ملف التنزيلات.")
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(itemUri, doneValues, null, null)
+                    Result.success(
+                        SavedPdfOutput(
+                            uri = itemUri,
+                            displayName = fileName,
+                            locationLabel = "Downloads/AlkamelCards/$fileName"
+                        )
+                    )
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(itemUri, null, null) }
+                    if (e is CancellationException) throw e
+                    Result.failure(e)
+                }
+            } else {
+                val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: File(context.cacheDir, "pdfs")
+                val targetDir = File(baseDir, "AlkamelCards").apply { mkdirs() }
+                val primaryFile = File(targetDir, primaryName)
+                val destFile = if (primaryFile.exists()) File(targetDir, uniqueWithTimeName) else primaryFile
+                FileInputStream(sourcePdfFile).use { inp ->
+                    FileOutputStream(destFile).use { out ->
+                        inp.copyTo(out)
+                        out.flush()
+                    }
+                }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destFile)
+                Result.success(
+                    SavedPdfOutput(
+                        uri = uri,
+                        displayName = destFile.name,
+                        locationLabel = destFile.name
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    private fun mediaStoreDownloadExists(
+        resolver: android.content.ContentResolver,
+        displayName: String,
+        relativePath: String
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
+            val args = arrayOf(displayName, "$relativePath%")
+            resolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Downloads._ID),
+                selection,
+                args,
+                null
+            )?.use { cursor ->
+                cursor.moveToFirst()
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun saveNamedDocument(
+        context: Context,
+        doc: PdfDocument,
+        storeName: String?,
+        fallbackLabel: String?,
+        timestampMillis: Long
+    ): PdfResult {
+        val dir = File(context.cacheDir, "pdfs").apply { mkdirs() }
+        val primaryName = buildPrintPdfFileName(
+            storeName = storeName,
+            fallbackPackageOrTemplate = fallbackLabel,
+            printDateMillis = timestampMillis,
+            includeTime = false
+        )
+        val candidate = File(dir, primaryName)
+        val file = if (candidate.exists()) {
+            val timedName = buildPrintPdfFileName(
+                storeName = storeName,
+                fallbackPackageOrTemplate = fallbackLabel,
+                printDateMillis = timestampMillis,
+                includeTime = true
+            )
+            File(dir, timedName)
+        } else {
+            candidate
+        }
+        FileOutputStream(file).use { doc.writeTo(it) }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        return PdfResult.Success(file, uri)
+    }
+
     private fun saveDocument(context: Context, doc: PdfDocument, prefix: String): PdfResult {
         val dir = File(context.cacheDir, "pdfs").apply { mkdirs() }
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val file = File(dir, "${prefix}_$stamp.pdf")
+        val fileName = buildPrintPdfFileName(
+            storeName = null,
+            fallbackPackageOrTemplate = prefix,
+            printDateMillis = System.currentTimeMillis(),
+            includeTime = true
+        )
+        val file = File(dir, fileName)
         FileOutputStream(file).use { doc.writeTo(it) }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         return PdfResult.Success(file, uri)

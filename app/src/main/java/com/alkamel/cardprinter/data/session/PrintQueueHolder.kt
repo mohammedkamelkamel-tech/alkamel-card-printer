@@ -8,15 +8,24 @@ import kotlinx.coroutines.flow.asStateFlow
 
 data class PrintQueuePayload(
     val cards: List<CardEntity> = emptyList(),
-    val template: CardTemplateEntity? = null
+    val template: CardTemplateEntity? = null,
+    val recipientStoreName: String = ""
 )
 
 object PrintQueueHolder {
     private val _queue = MutableStateFlow(PrintQueuePayload())
     val queue: StateFlow<PrintQueuePayload> = _queue.asStateFlow()
 
-    fun setQueue(cards: List<CardEntity>, template: CardTemplateEntity? = null) {
-        _queue.value = PrintQueuePayload(cards = cards, template = template)
+    fun setQueue(
+        cards: List<CardEntity>,
+        template: CardTemplateEntity? = null,
+        recipientStoreName: String = ""
+    ) {
+        _queue.value = PrintQueuePayload(
+            cards = cards,
+            template = template,
+            recipientStoreName = recipientStoreName.trim()
+        )
     }
 
     fun clear() {

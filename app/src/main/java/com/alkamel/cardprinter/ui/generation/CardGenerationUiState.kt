@@ -7,6 +7,7 @@ import com.alkamel.cardprinter.data.util.GenerationCharset
 
 data class CardGenerationUiState(
     val accountName: String = "admin",
+    val storeNameInput: String = "",
     val mikrotikHostLabel: String = "",
     val isConnectedToMikrotik: Boolean = false,
     val charset: GenerationCharset = GenerationCharset.NUMBERS_ONLY,

@@ -267,14 +267,28 @@ object CardBitmapRenderer {
         pageHeightPx: Int = CardLayoutMetrics.A4_PREVIEW_HEIGHT
     ): Bitmap {
         val safeTemplate = CardLayoutMetrics.sanitize(template)
-        val pageBmp = Bitmap.createBitmap(pageWidthPx, pageHeightPx, Bitmap.Config.ARGB_8888)
+        val (targetW, targetH, pageBmp) = try {
+            Triple(
+                pageWidthPx,
+                pageHeightPx,
+                Bitmap.createBitmap(pageWidthPx, pageHeightPx, Bitmap.Config.ARGB_8888)
+            )
+        } catch (_: OutOfMemoryError) {
+            val fallbackW = CardLayoutMetrics.A4_PREVIEW_WIDTH
+            val fallbackH = CardLayoutMetrics.A4_PREVIEW_HEIGHT
+            Triple(
+                fallbackW,
+                fallbackH,
+                Bitmap.createBitmap(fallbackW, fallbackH, Bitmap.Config.RGB_565)
+            )
+        }
         val canvas = Canvas(pageBmp)
         val preloadedBg = decodeBackgroundBitmap(safeTemplate)
         try {
             drawA4PageOnCanvas(
                 canvas = canvas,
-                pageWidth = pageWidthPx.toFloat(),
-                pageHeight = pageHeightPx.toFloat(),
+                pageWidth = targetW.toFloat(),
+                pageHeight = targetH.toFloat(),
                 cardsOnPage = cardsOnPage,
                 template = safeTemplate,
                 headerTitle = headerTitle,

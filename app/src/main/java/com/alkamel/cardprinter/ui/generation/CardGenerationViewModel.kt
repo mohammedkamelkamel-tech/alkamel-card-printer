@@ -80,6 +80,7 @@ class CardGenerationViewModel(
     }
 
     fun onAccountChange(value: String) = _uiState.update { it.copy(accountName = value) }
+    fun onStoreNameChange(value: String) = _uiState.update { it.copy(storeNameInput = value.take(60)) }
     fun onCharsetChange(charset: GenerationCharset) = _uiState.update { it.copy(charset = charset) }
     fun onUsernameOnlyChange(usernameOnly: Boolean) = _uiState.update { it.copy(usernameOnly = usernameOnly) }
     fun onPackageNameManualChange(value: String) = _uiState.update { it.copy(selectedPackageName = value, selectedPackageId = null) }
@@ -331,7 +332,11 @@ class CardGenerationViewModel(
             packageName = pkgName
         )
 
-        PrintQueueHolder.setQueue(cards = cards, template = matchingTemplate)
+        PrintQueueHolder.setQueue(
+            cards = cards,
+            template = matchingTemplate,
+            recipientStoreName = state.storeNameInput.trim()
+        )
         return true
     }
 

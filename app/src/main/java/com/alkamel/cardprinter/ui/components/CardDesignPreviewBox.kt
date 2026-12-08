@@ -54,15 +54,18 @@ fun CardDesignPreviewBox(
     isInteractive: Boolean,
     onElementDragged: (DesignerElement, Float, Float) -> Unit,
     onElementSelected: (DesignerElement) -> Unit = {},
+    zoomScale: Float = 1f,
     modifier: Modifier = Modifier
 ) {
     val safeTemplate = remember(template) { CardLayoutMetrics.sanitize(template) }
+    val safeZoom = zoomScale.coerceIn(1f, 3f)
     val latestTemplate by rememberUpdatedState(safeTemplate)
     val latestUsername by rememberUpdatedState(sampleUsername)
     val latestPassword by rememberUpdatedState(samplePassword)
     val latestSelected by rememberUpdatedState(selectedElement)
     val latestOnDragged by rememberUpdatedState(onElementDragged)
     val latestOnSelected by rememberUpdatedState(onElementSelected)
+    val latestZoom by rememberUpdatedState(safeZoom)
 
     val bgState by produceState<Pair<String?, Bitmap?>>(
         initialValue = null to null,
@@ -98,14 +101,19 @@ fun CardDesignPreviewBox(
                         Modifier
                             .pointerInput(Unit) {
                                 detectTapGestures { offset ->
+                                    val w = size.width.toFloat()
+                                    val h = size.height.toFloat()
+                                    val z = latestZoom
+                                    val cardX = (offset.x - w / 2f) / z + w / 2f
+                                    val cardY = (offset.y - h / 2f) / z + h / 2f
                                     val hit = CardBitmapRenderer.hitTestElement(
-                                        touchX = offset.x,
-                                        touchY = offset.y,
+                                        touchX = cardX,
+                                        touchY = cardY,
                                         sampleUsername = latestUsername,
                                         samplePassword = latestPassword,
                                         template = latestTemplate,
-                                        cardW = size.width.toFloat(),
-                                        cardH = size.height.toFloat()
+                                        cardW = w,
+                                        cardH = h
                                     )
                                     if (hit != null) {
                                         latestOnSelected(hit)
@@ -116,14 +124,19 @@ fun CardDesignPreviewBox(
                                 var activeDragElement: DesignerElement = DesignerElement.USERNAME
                                 detectDragGestures(
                                     onDragStart = { startOffset ->
+                                        val w = size.width.toFloat()
+                                        val h = size.height.toFloat()
+                                        val z = latestZoom
+                                        val cardX = (startOffset.x - w / 2f) / z + w / 2f
+                                        val cardY = (startOffset.y - h / 2f) / z + h / 2f
                                         val hit = CardBitmapRenderer.hitTestElement(
-                                            touchX = startOffset.x,
-                                            touchY = startOffset.y,
+                                            touchX = cardX,
+                                            touchY = cardY,
                                             sampleUsername = latestUsername,
                                             samplePassword = latestPassword,
                                             template = latestTemplate,
-                                            cardW = size.width.toFloat(),
-                                            cardH = size.height.toFloat()
+                                            cardW = w,
+                                            cardH = h
                                         )
                                         activeDragElement = hit ?: latestSelected ?: DesignerElement.USERNAME
                                         latestOnSelected(activeDragElement)
@@ -132,8 +145,13 @@ fun CardDesignPreviewBox(
                                     change.consume()
                                     val w = size.width.toFloat()
                                     val h = size.height.toFloat()
+                                    val z = latestZoom
                                     if (w > 1f && h > 1f) {
-                                        latestOnDragged(activeDragElement, dragAmount.x / w, dragAmount.y / h)
+                                        latestOnDragged(
+                                            activeDragElement,
+                                            dragAmount.x / (w * z),
+                                            dragAmount.y / (h * z)
+                                        )
                                     }
                                 }
                             }
@@ -142,14 +160,20 @@ fun CardDesignPreviewBox(
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 drawIntoCanvas { canvas ->
+                    val nc = canvas.nativeCanvas
+                    val sc = nc.save()
+                    if (safeZoom > 1.001f) {
+                        nc.scale(safeZoom, safeZoom, size.width / 2f, size.height / 2f)
+                    }
                     CardBitmapRenderer.drawCardOnCanvas(
-                        canvas = canvas.nativeCanvas,
+                        canvas = nc,
                         dest = RectF(0f, 0f, size.width, size.height),
                         card = sampleCard,
                         template = safeTemplate,
                         preloadedBackground = activeBgBitmap,
                         selectedElementHighlight = if (isInteractive) selectedElement else null
                     )
+                    nc.restoreToCount(sc)
                 }
             }
         }
