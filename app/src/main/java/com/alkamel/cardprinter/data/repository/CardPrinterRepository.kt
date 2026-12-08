@@ -6,6 +6,8 @@ import com.alkamel.cardprinter.data.local.entity.CardEntity
 import com.alkamel.cardprinter.data.local.entity.CardPackageEntity
 import com.alkamel.cardprinter.data.local.entity.CardSessionEntity
 import com.alkamel.cardprinter.data.local.entity.CardTemplateEntity
+import com.alkamel.cardprinter.data.local.entity.NetworkDeviceEntity
+import com.alkamel.cardprinter.data.local.entity.NetworkDevicePingLogEntity
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.entity.SavedNetworkEntity
 import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
@@ -13,6 +15,9 @@ import com.alkamel.cardprinter.data.local.entity.normalizedDateKey
 import com.alkamel.cardprinter.data.local.model.CardCountsSummary
 import com.alkamel.cardprinter.data.local.model.CardSalesMeta
 import com.alkamel.cardprinter.data.local.model.ComprehensiveSalesReport
+import com.alkamel.cardprinter.data.local.model.DeviceCheckMethod
+import com.alkamel.cardprinter.data.local.model.DeviceConnectionStatus
+import com.alkamel.cardprinter.data.local.model.NetworkDeviceCountsSummary
 import com.alkamel.cardprinter.data.local.model.PackageCardCount
 import com.alkamel.cardprinter.data.local.model.PeriodSalesSummary
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
@@ -31,6 +36,7 @@ class CardPrinterRepository(private val database: AlkamelDatabase) {
     private val templateDao get() = database.cardTemplateDao()
     private val salesDao get() = database.printSalesLogDao()
     private val sessionDao get() = database.cardSessionDao()
+    private val networkDeviceDao get() = database.networkDeviceDao()
 
     private suspend inline fun <T> safeDbCall(crossinline block: suspend () -> T): Result<T> {
         return try {
@@ -317,6 +323,70 @@ class CardPrinterRepository(private val database: AlkamelDatabase) {
                 monthStart = DateTimeUtils.monthStartDateKey()
             )
         }
+
+    // =========================================================================
+    // Local Network Devices Management & Ping History (100% Offline SQLite)
+    // =========================================================================
+
+    fun observeAllNetworkDevices(): Flow<List<NetworkDeviceEntity>> =
+        networkDeviceDao.observeAllDevices()
+
+    fun observeNetworkDeviceCounts(): Flow<NetworkDeviceCountsSummary> =
+        networkDeviceDao.observeDeviceCounts()
+
+    fun observeNetworkDeviceLocationGroups(): Flow<List<String>> =
+        networkDeviceDao.observeDistinctLocationGroups()
+
+    suspend fun getAllNetworkDevicesOnce(): List<NetworkDeviceEntity> =
+        networkDeviceDao.getAllDevicesOnce()
+
+    suspend fun saveNetworkDevice(device: NetworkDeviceEntity): Result<Long> = safeDbCall {
+        networkDeviceDao.upsertDevice(device)
+    }
+
+    suspend fun deleteNetworkDevice(device: NetworkDeviceEntity): Result<Unit> = safeDbCall {
+        networkDeviceDao.deleteDevice(device)
+    }
+
+    fun observePingLogsForDevice(deviceId: Long, limit: Int = 30): Flow<List<NetworkDevicePingLogEntity>> =
+        networkDeviceDao.observeRecentLogsForDevice(deviceId, limit)
+
+    suspend fun recordNetworkDevicePingResult(
+        deviceId: Long,
+        status: DeviceConnectionStatus,
+        latencyMs: Int?,
+        packetLossPercent: Int,
+        packetsSent: Int,
+        packetsReceived: Int,
+        checkMethod: DeviceCheckMethod,
+        errorMessage: String,
+        checkedAtMillis: Long
+    ): Result<Unit> = safeDbCall {
+        database.withTransaction {
+            networkDeviceDao.updateDevicePingResult(
+                deviceId = deviceId,
+                status = status,
+                latencyMs = latencyMs,
+                packetLossPercent = packetLossPercent,
+                errorMessage = errorMessage,
+                checkedAtMillis = checkedAtMillis
+            )
+            networkDeviceDao.insertPingLog(
+                NetworkDevicePingLogEntity(
+                    deviceId = deviceId,
+                    status = status,
+                    latencyMs = latencyMs,
+                    packetLossPercent = packetLossPercent,
+                    packetsSent = packetsSent,
+                    packetsReceived = packetsReceived,
+                    checkMethod = checkMethod,
+                    errorMessage = errorMessage,
+                    checkedAtMillis = checkedAtMillis
+                )
+            )
+            networkDeviceDao.pruneOldLogsForDevice(deviceId = deviceId, keepCount = 50)
+        }
+    }
 }
 
 internal fun buildComprehensiveSalesReport(

@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.rounded.PersonOff
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -76,6 +79,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.alkamel.cardprinter.data.local.model.NetworkDeviceCountsSummary
 import com.alkamel.cardprinter.ui.navigation.AppRoutes
 import com.alkamel.cardprinter.ui.theme.AlkamelTheme
 import com.alkamel.cardprinter.ui.theme.SkyFabBlue
@@ -351,6 +355,16 @@ fun DashboardScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.weight(1f)
             ) {
+                item(
+                    key = "network_devices_banner",
+                    span = { GridItemSpan(2) }
+                ) {
+                    NetworkDevicesDashboardBannerCard(
+                        summary = state.networkDevicesSummary,
+                        onClick = { onNavigate(AppRoutes.NETWORK_DEVICES) }
+                    )
+                }
+
                 items(tiles) { tile ->
                     Card(
                         shape = RoundedCornerShape(20.dp),
@@ -502,6 +516,17 @@ fun DashboardScreen(
                     }
                 )
                 ListItem(
+                    headlineContent = { Text("إدارة أجهزة الشبكة", fontWeight = FontWeight.Bold) },
+                    supportingContent = {
+                        Text("مراقبة أجهزة الشبكة المحلية (MikroTik، Ubiquiti، NanoStation، AP) عبر Ping")
+                    },
+                    leadingContent = { Icon(Icons.Rounded.Router, contentDescription = null, tint = SkyFabBlue) },
+                    modifier = Modifier.clickable {
+                        showQuickActionsSheet = false
+                        onNavigate(AppRoutes.NETWORK_DEVICES)
+                    }
+                )
+                ListItem(
                     headlineContent = { Text("الأكثر مبيعات واستهلاك الفيلانات", fontWeight = FontWeight.Bold) },
                     supportingContent = { Text("عرض الفئات الأكثر مبيعاً يومياً والفيلانات الأكثر استهلاكاً للبيانات") },
                     leadingContent = { Icon(Icons.Rounded.Leaderboard, contentDescription = null, tint = Color(0xFFF59E0B)) },
@@ -601,6 +626,140 @@ private fun MetricGaugeCircle(
                 fontSize = if (valueText.length > 5) 11.sp else 15.sp,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun NetworkDevicesDashboardBannerCard(
+    summary: NetworkDeviceCountsSummary,
+    onClick: () -> Unit
+) {
+    val skyAccent = Color(0xFF38BDF8)
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF111B2E)),
+        border = BorderStroke(1.dp, skyAccent.copy(alpha = 0.35f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(skyAccent.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Router,
+                        contentDescription = "إدارة أجهزة الشبكة",
+                        tint = skyAccent,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "إدارة أجهزة الشبكة",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "مراقبة MikroTik و Ubiquiti و NanoStation و AP عبر Ping محلي",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = SkyFabBlue.copy(alpha = 0.2f),
+                    border = BorderStroke(1.dp, skyAccent.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = "فتح",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        color = skyAccent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DeviceSummaryPill(
+                    modifier = Modifier.weight(1f),
+                    label = "الإجمالي",
+                    value = summary.totalCount,
+                    color = skyAccent
+                )
+                DeviceSummaryPill(
+                    modifier = Modifier.weight(1f),
+                    label = "متصلة",
+                    value = summary.onlineCount,
+                    color = Color(0xFF22C55E)
+                )
+                DeviceSummaryPill(
+                    modifier = Modifier.weight(1f),
+                    label = "متوقفة",
+                    value = summary.offlineCount,
+                    color = Color(0xFFEF4444)
+                )
+                DeviceSummaryPill(
+                    modifier = Modifier.weight(1f),
+                    label = "بطيئة",
+                    value = summary.slowCount,
+                    color = Color(0xFFF59E0B)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceSummaryPill(
+    modifier: Modifier = Modifier,
+    label: String,
+    value: Int,
+    color: Color
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = color.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.28f))
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 6.dp, horizontal = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = value.toString(),
+                color = color,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 15.sp
+            )
+            Text(
+                text = label,
+                color = Color(0xFFCBD5E1),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium
             )
         }
     }

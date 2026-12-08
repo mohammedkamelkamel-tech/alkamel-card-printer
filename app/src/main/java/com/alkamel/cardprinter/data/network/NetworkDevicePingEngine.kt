@@ -1,0 +1,512 @@
+package com.alkamel.cardprinter.data.network
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.alkamel.cardprinter.data.local.entity.NetworkDeviceEntity
+import com.alkamel.cardprinter.data.local.model.DeviceCheckMethod
+import com.alkamel.cardprinter.data.local.model.DeviceConnectionStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.net.ConnectException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import kotlin.math.roundToInt
+
+data class NetworkDeviceCheckResult(
+    val deviceId: Long,
+    val status: DeviceConnectionStatus,
+    val latencyMs: Int?,
+    val packetLossPercent: Int,
+    val packetsSent: Int,
+    val packetsReceived: Int,
+    val effectiveMethod: DeviceCheckMethod,
+    val errorMessage: String = "",
+    val checkedAtMillis: Long = System.currentTimeMillis()
+)
+
+data class ParsedPingSummary(
+    val packetsSent: Int,
+    val packetsReceived: Int,
+    val packetLossPercent: Int,
+    val averageLatencyMs: Int?
+)
+
+/**
+ * Pure-Kotlin parser for real Android/Linux `ping` command output (iputils & BusyBox formats).
+ */
+object PingOutputParser {
+
+    private val packetsRegex = Regex(
+        pattern = """(\d+)\s+packets?\s+transmitted,\s+(\d+)\s+(?:packets?\s+)?received(?:,.*?(\d+(?:\.\d+)?)%\s+packet\s+loss)?""",
+        option = RegexOption.IGNORE_CASE
+    )
+    private val rttRegex = Regex(
+        pattern = """(?:rtt|round-trip)\s+min/avg/max(?:/(?:mdev|stddev))?\s*=\s*[\d.]+/([\d.]+)/[\d.]+""",
+        option = RegexOption.IGNORE_CASE
+    )
+    private val singleTimeRegex = Regex(
+        pattern = """time[=<]\s*([\d.]+)\s*ms""",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    fun parse(output: String, expectedCount: Int): ParsedPingSummary {
+        val sampleTimes = singleTimeRegex.findAll(output)
+            .mapNotNull { it.groupValues[1].toDoubleOrNull() }
+            .toList()
+
+        val packetMatch = packetsRegex.find(output)
+        val sent = packetMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: expectedCount.coerceAtLeast(1)
+        val received = packetMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+            ?: sampleTimes.size.coerceAtMost(sent)
+
+        val computedLoss = if (sent > 0) {
+            (((sent - received).coerceIn(0, sent) * 100.0) / sent.toDouble()).roundToInt()
+        } else {
+            100
+        }
+        val loss = packetMatch?.groupValues?.getOrNull(3)?.toDoubleOrNull()?.roundToInt()
+            ?.coerceIn(0, 100)
+            ?: computedLoss
+
+        val avgFromSummary = rttRegex.find(output)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+        val avgLatency = when {
+            received <= 0 -> null
+            avgFromSummary != null -> avgFromSummary.roundToInt().coerceAtLeast(1)
+            sampleTimes.isNotEmpty() -> sampleTimes.average().roundToInt().coerceAtLeast(1)
+            else -> null
+        }
+
+        return ParsedPingSummary(
+            packetsSent = sent,
+            packetsReceived = received,
+            packetLossPercent = loss,
+            averageLatencyMs = avgLatency
+        )
+    }
+}
+
+/**
+ * Performs genuine local network connectivity checks (ICMP Ping + TCP Port probing) on Dispatchers.IO.
+ * Zero simulated or fake responses.
+ */
+object NetworkDevicePingEngine {
+
+    const val SLOW_LATENCY_THRESHOLD_MS = 120
+    private const val DEFAULT_PING_PACKETS = 3
+    private const val DEFAULT_PING_TIMEOUT_SEC = 2
+    private const val DEFAULT_TCP_TIMEOUT_MS = 2000
+
+    private val safeHostCharsRegex = Regex("""^[A-Za-z0-9.-]+$""")
+    private val ipv4NumericLookalikeRegex = Regex("""^[0-9.]+$""")
+    private val macAddressRegex = Regex("""^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$""")
+
+    /**
+     * Strictly validates an IPv4 address or RFC-1123 local hostname to prevent command injection
+     * and catch malformed addresses before invoking OS tools or sockets.
+     */
+    fun isValidHostOrIp(rawHost: String): Boolean {
+        val host = rawHost.trim()
+        if (host.isEmpty() || host.length > 253) return false
+        if (host.startsWith('-') || host.startsWith('.') || host.endsWith('.')) return false
+        if (!safeHostCharsRegex.matches(host)) return false
+
+        if (ipv4NumericLookalikeRegex.matches(host)) {
+            val parts = host.split('.')
+            if (parts.size != 4) return false
+            return parts.all { part ->
+                part.isNotEmpty() && part.length <= 3 &&
+                    part.toIntOrNull()?.let { it in 0..255 } == true
+            }
+        }
+
+        val labels = host.split('.')
+        if (labels.any { it.isEmpty() || it.length > 63 || it.startsWith('-') || it.endsWith('-') }) {
+            return false
+        }
+        return host.any { it.isLetter() }
+    }
+
+    fun isValidMacAddress(rawMac: String): Boolean {
+        val mac = rawMac.trim()
+        if (mac.isEmpty()) return true
+        return macAddressRegex.matches(mac)
+    }
+
+    fun classifyStatus(
+        packetsSent: Int,
+        packetsReceived: Int,
+        latencyMs: Int?
+    ): DeviceConnectionStatus {
+        if (packetsSent <= 0 || packetsReceived <= 0) {
+            return DeviceConnectionStatus.OFFLINE
+        }
+        val lossPercent = (((packetsSent - packetsReceived).coerceIn(0, packetsSent) * 100.0) / packetsSent.toDouble())
+            .roundToInt()
+        if (lossPercent >= 100) {
+            return DeviceConnectionStatus.OFFLINE
+        }
+        if (lossPercent > 0 || (latencyMs != null && latencyMs >= SLOW_LATENCY_THRESHOLD_MS)) {
+            return DeviceConnectionStatus.SLOW
+        }
+        return DeviceConnectionStatus.ONLINE
+    }
+
+    fun isNetworkConnected(context: Context): Boolean {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val activeNetwork = cm.activeNetwork ?: return false
+            val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }.getOrDefault(true)
+    }
+
+    suspend fun checkDevice(
+        context: Context,
+        device: NetworkDeviceEntity
+    ): NetworkDeviceCheckResult = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val host = device.ipAddress.trim()
+
+        if (!isValidHostOrIp(host)) {
+            return@withContext NetworkDeviceCheckResult(
+                deviceId = device.id,
+                status = DeviceConnectionStatus.OFFLINE,
+                latencyMs = null,
+                packetLossPercent = 100,
+                packetsSent = 0,
+                packetsReceived = 0,
+                effectiveMethod = device.checkMethod,
+                errorMessage = "عنوان IP أو اسم المضيف غير صالح",
+                checkedAtMillis = now
+            )
+        }
+
+        if (!isNetworkConnected(context)) {
+            return@withContext NetworkDeviceCheckResult(
+                deviceId = device.id,
+                status = DeviceConnectionStatus.OFFLINE,
+                latencyMs = null,
+                packetLossPercent = 100,
+                packetsSent = 0,
+                packetsReceived = 0,
+                effectiveMethod = device.checkMethod,
+                errorMessage = "الجهاز غير متصل بالشبكة المحلية أو الواي فاي",
+                checkedAtMillis = now
+            )
+        }
+
+        val effectivePort = device.port.takeIf { it in 1..65535 } ?: device.deviceType.defaultPort
+
+        when (device.checkMethod) {
+            DeviceCheckMethod.ICMP_PING -> runIcmpOrReachableCheck(device.id, host)
+            DeviceCheckMethod.TCP_PORT -> runTcpPortCheck(device.id, host, effectivePort)
+            DeviceCheckMethod.AUTO -> {
+                val icmpResult = runIcmpOrReachableCheck(device.id, host)
+                if (icmpResult.status == DeviceConnectionStatus.ONLINE ||
+                    icmpResult.status == DeviceConnectionStatus.SLOW
+                ) {
+                    icmpResult
+                } else if (effectivePort in 1..65535) {
+                    val tcpResult = runTcpPortCheck(device.id, host, effectivePort)
+                    if (tcpResult.status != DeviceConnectionStatus.OFFLINE) {
+                        tcpResult
+                    } else {
+                        icmpResult.copy(
+                            errorMessage = icmpResult.errorMessage.ifBlank { tcpResult.errorMessage }
+                        )
+                    }
+                } else {
+                    icmpResult
+                }
+            }
+        }
+    }
+
+    suspend fun checkDevicesInParallel(
+        context: Context,
+        devices: List<NetworkDeviceEntity>,
+        maxConcurrency: Int = 6,
+        onDeviceChecked: suspend (NetworkDeviceCheckResult) -> Unit
+    ): List<NetworkDeviceCheckResult> = coroutineScope {
+        if (devices.isEmpty()) return@coroutineScope emptyList()
+        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 12))
+        devices.map { device ->
+            async(Dispatchers.IO) {
+                semaphore.withPermit {
+                    val result = checkDevice(context, device)
+                    onDeviceChecked(result)
+                    result
+                }
+            }
+        }.awaitAll()
+    }
+
+    private fun runIcmpOrReachableCheck(
+        deviceId: Long,
+        host: String,
+        packetCount: Int = DEFAULT_PING_PACKETS,
+        timeoutSec: Int = DEFAULT_PING_TIMEOUT_SEC
+    ): NetworkDeviceCheckResult {
+        val checkedAt = System.currentTimeMillis()
+        val pingBinary = if (File("/system/bin/ping").canExecute()) "/system/bin/ping" else "ping"
+        var process: Process? = null
+        try {
+            process = ProcessBuilder(
+                pingBinary,
+                "-c",
+                packetCount.toString(),
+                "-W",
+                timeoutSec.toString(),
+                host
+            )
+                .redirectErrorStream(true)
+                .start()
+
+            val outputBuilder = StringBuilder()
+            val readerThread = Thread {
+                runCatching {
+                    process.inputStream.bufferedReader().use { reader ->
+                        val buffer = CharArray(1024)
+                        while (true) {
+                            val read = reader.read(buffer)
+                            if (read <= 0) break
+                            outputBuilder.append(buffer, 0, read)
+                        }
+                    }
+                }
+            }.apply { start() }
+
+            val maxWaitMs = ((packetCount * timeoutSec) + 4) * 1000L
+            val waiterThread = Thread {
+                runCatching { process.waitFor() }
+            }.apply { start() }
+            waiterThread.join(maxWaitMs)
+            if (waiterThread.isAlive) {
+                process.destroy()
+                waiterThread.join(500L)
+            }
+            readerThread.join(1000L)
+
+            val output = outputBuilder.toString()
+            if (output.contains("Operation not permitted", ignoreCase = true) ||
+                output.contains("Permission denied", ignoreCase = true)
+            ) {
+                return runInetAddressReachableFallback(deviceId, host, packetCount, timeoutSec * 1000)
+            }
+
+            if (output.contains("unknown host", ignoreCase = true) ||
+                output.contains("bad address", ignoreCase = true) ||
+                output.contains("Name or service not known", ignoreCase = true)
+            ) {
+                return NetworkDeviceCheckResult(
+                    deviceId = deviceId,
+                    status = DeviceConnectionStatus.OFFLINE,
+                    latencyMs = null,
+                    packetLossPercent = 100,
+                    packetsSent = packetCount,
+                    packetsReceived = 0,
+                    effectiveMethod = DeviceCheckMethod.ICMP_PING,
+                    errorMessage = "تعذر تحليل العنوان في الشبكة المحلية",
+                    checkedAtMillis = checkedAt
+                )
+            }
+
+            if (output.contains("Network is unreachable", ignoreCase = true)) {
+                return NetworkDeviceCheckResult(
+                    deviceId = deviceId,
+                    status = DeviceConnectionStatus.OFFLINE,
+                    latencyMs = null,
+                    packetLossPercent = 100,
+                    packetsSent = packetCount,
+                    packetsReceived = 0,
+                    effectiveMethod = DeviceCheckMethod.ICMP_PING,
+                    errorMessage = "الشبكة غير متاحة للوصول إلى هذا العنوان",
+                    checkedAtMillis = checkedAt
+                )
+            }
+
+            val parsed = PingOutputParser.parse(output, packetCount)
+            val status = classifyStatus(
+                packetsSent = parsed.packetsSent,
+                packetsReceived = parsed.packetsReceived,
+                latencyMs = parsed.averageLatencyMs
+            )
+            val errorMsg = when (status) {
+                DeviceConnectionStatus.ONLINE -> ""
+                DeviceConnectionStatus.SLOW -> {
+                    if (parsed.packetLossPercent > 0) {
+                        "فقدان حزم بنسبة ${parsed.packetLossPercent}%"
+                    } else {
+                        "استجابة بطيئة (${parsed.averageLatencyMs ?: 0} مللي ثانية)"
+                    }
+                }
+                else -> "الجهاز لا يستجيب لطلبات Ping (انتهت المهلة)"
+            }
+            return NetworkDeviceCheckResult(
+                deviceId = deviceId,
+                status = status,
+                latencyMs = parsed.averageLatencyMs,
+                packetLossPercent = parsed.packetLossPercent,
+                packetsSent = parsed.packetsSent,
+                packetsReceived = parsed.packetsReceived,
+                effectiveMethod = DeviceCheckMethod.ICMP_PING,
+                errorMessage = errorMsg,
+                checkedAtMillis = checkedAt
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IOException) {
+            return runInetAddressReachableFallback(deviceId, host, packetCount, timeoutSec * 1000)
+        } catch (_: Exception) {
+            return runInetAddressReachableFallback(deviceId, host, packetCount, timeoutSec * 1000)
+        } finally {
+            runCatching { process?.destroy() }
+        }
+    }
+
+    private fun runInetAddressReachableFallback(
+        deviceId: Long,
+        host: String,
+        attempts: Int,
+        timeoutMs: Int
+    ): NetworkDeviceCheckResult {
+        val checkedAt = System.currentTimeMillis()
+        val address = try {
+            InetAddress.getByName(host)
+        } catch (_: UnknownHostException) {
+            return NetworkDeviceCheckResult(
+                deviceId = deviceId,
+                status = DeviceConnectionStatus.OFFLINE,
+                latencyMs = null,
+                packetLossPercent = 100,
+                packetsSent = attempts,
+                packetsReceived = 0,
+                effectiveMethod = DeviceCheckMethod.ICMP_PING,
+                errorMessage = "تعذر العثور على عنوان الجهاز في الشبكة",
+                checkedAtMillis = checkedAt
+            )
+        }
+
+        val latencies = mutableListOf<Int>()
+        for (i in 0 until attempts) {
+            val startNs = System.nanoTime()
+            val reachable = runCatching { address.isReachable(timeoutMs) }.getOrDefault(false)
+            if (reachable) {
+                val rttMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+                latencies.add(rttMs)
+            }
+        }
+
+        val received = latencies.size
+        val loss = (((attempts - received) * 100.0) / attempts.toDouble()).roundToInt().coerceIn(0, 100)
+        val avgLatency = if (latencies.isNotEmpty()) latencies.average().roundToInt().coerceAtLeast(1) else null
+        val status = classifyStatus(attempts, received, avgLatency)
+        val error = when (status) {
+            DeviceConnectionStatus.ONLINE -> ""
+            DeviceConnectionStatus.SLOW -> "استجابة بطيئة أو فقدان جزئي للحزم"
+            else -> "لا توجد استجابة من الجهاز على الشبكة"
+        }
+
+        return NetworkDeviceCheckResult(
+            deviceId = deviceId,
+            status = status,
+            latencyMs = avgLatency,
+            packetLossPercent = loss,
+            packetsSent = attempts,
+            packetsReceived = received,
+            effectiveMethod = DeviceCheckMethod.ICMP_PING,
+            errorMessage = error,
+            checkedAtMillis = checkedAt
+        )
+    }
+
+    private fun runTcpPortCheck(
+        deviceId: Long,
+        host: String,
+        port: Int,
+        attempts: Int = DEFAULT_PING_PACKETS,
+        timeoutMs: Int = DEFAULT_TCP_TIMEOUT_MS
+    ): NetworkDeviceCheckResult {
+        val checkedAt = System.currentTimeMillis()
+        val address = try {
+            InetAddress.getByName(host)
+        } catch (_: UnknownHostException) {
+            return NetworkDeviceCheckResult(
+                deviceId = deviceId,
+                status = DeviceConnectionStatus.OFFLINE,
+                latencyMs = null,
+                packetLossPercent = 100,
+                packetsSent = attempts,
+                packetsReceived = 0,
+                effectiveMethod = DeviceCheckMethod.TCP_PORT,
+                errorMessage = "تعذر تحليل عنوان الجهاز $host",
+                checkedAtMillis = checkedAt
+            )
+        }
+
+        val latencies = mutableListOf<Int>()
+        var lastReason = ""
+        for (i in 0 until attempts) {
+            val startNs = System.nanoTime()
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(address, port), timeoutMs)
+                }
+                val rttMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+                latencies.add(rttMs)
+            } catch (_: SocketTimeoutException) {
+                lastReason = "انتهت مهلة الاتصال بالمنفذ $port"
+            } catch (e: ConnectException) {
+                lastReason = if (e.message?.contains("refused", ignoreCase = true) == true) {
+                    "تم رفض الاتصال على المنفذ $port (المنفذ مغلق)"
+                } else {
+                    "تعذر الوصول إلى المنفذ $port"
+                }
+            } catch (_: IOException) {
+                lastReason = "فشل الاتصال عبر المنفذ $port"
+            }
+        }
+
+        val received = latencies.size
+        val loss = (((attempts - received) * 100.0) / attempts.toDouble()).roundToInt().coerceIn(0, 100)
+        val avgLatency = if (latencies.isNotEmpty()) latencies.average().roundToInt().coerceAtLeast(1) else null
+        val status = classifyStatus(attempts, received, avgLatency)
+        val error = when (status) {
+            DeviceConnectionStatus.ONLINE -> ""
+            DeviceConnectionStatus.SLOW -> {
+                if (loss > 0) "اتصال غير مستقر على المنفذ $port (فقدان $loss%)"
+                else "استجابة بطيئة على المنفذ $port (${avgLatency ?: 0} مللي ثانية)"
+            }
+            else -> lastReason.ifBlank { "لا توجد استجابة على المنفذ $port" }
+        }
+
+        return NetworkDeviceCheckResult(
+            deviceId = deviceId,
+            status = status,
+            latencyMs = avgLatency,
+            packetLossPercent = loss,
+            packetsSent = attempts,
+            packetsReceived = received,
+            effectiveMethod = DeviceCheckMethod.TCP_PORT,
+            errorMessage = error,
+            checkedAtMillis = checkedAt
+        )
+    }
+}

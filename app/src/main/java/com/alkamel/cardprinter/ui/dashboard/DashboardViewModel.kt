@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.alkamel.cardprinter.data.local.model.CardCountsSummary
 import com.alkamel.cardprinter.data.local.model.ComprehensiveSalesReport
+import com.alkamel.cardprinter.data.local.model.NetworkDeviceCountsSummary
 import com.alkamel.cardprinter.data.local.util.DateTimeUtils
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
@@ -48,7 +49,8 @@ data class DashboardUiState(
     val isSyncBarVisible: Boolean = false,
     val sessionLoadProgress: Int = 0,
     val sessionLoadLabel: String = "",
-    val syncCompletionMessage: String? = null
+    val syncCompletionMessage: String? = null,
+    val networkDevicesSummary: NetworkDeviceCountsSummary = NetworkDeviceCountsSummary()
 )
 
 class DashboardViewModel(
@@ -69,9 +71,10 @@ class DashboardViewModel(
                 LocalSessionHolder.activeSession,
                 repository.observeCardCounts(),
                 repository.observePackageCount(),
-                repository.observeComprehensiveSalesReport()
-            ) { session, cardCounts, pkgCount, salesReport ->
-                DashboardBundle(session, cardCounts, pkgCount, salesReport)
+                repository.observeComprehensiveSalesReport(),
+                repository.observeNetworkDeviceCounts()
+            ) { session, cardCounts, pkgCount, salesReport, networkDeviceCounts ->
+                DashboardBundle(session, cardCounts, pkgCount, salesReport, networkDeviceCounts)
             }.collect { bundle ->
                 val session = bundle.session
                 val status = session?.systemStatus
@@ -108,7 +111,8 @@ class DashboardViewModel(
                         todaySalesCardsCount = bundle.salesReport.today.totalCards,
                         topSellingPackageName = bundle.salesReport.topSellingPackage?.packageName.orEmpty(),
                         showFastSessionPrompt = current.showFastSessionPrompt ||
-                            (connected && session?.shouldPromptFastSessionLoad == true)
+                            (connected && session?.shouldPromptFastSessionLoad == true),
+                        networkDevicesSummary = bundle.networkDevicesSummary
                     )
                 }
 
@@ -321,6 +325,7 @@ class DashboardViewModel(
         val session: ActiveSession?,
         val cardCounts: CardCountsSummary,
         val packagesCount: Int,
-        val salesReport: ComprehensiveSalesReport
+        val salesReport: ComprehensiveSalesReport,
+        val networkDevicesSummary: NetworkDeviceCountsSummary
     )
 }

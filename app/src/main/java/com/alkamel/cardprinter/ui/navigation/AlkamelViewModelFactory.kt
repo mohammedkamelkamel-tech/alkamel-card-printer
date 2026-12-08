@@ -10,6 +10,7 @@ import com.alkamel.cardprinter.ui.designer.CardDesignerViewModel
 import com.alkamel.cardprinter.ui.expired.ExpiredCardsViewModel
 import com.alkamel.cardprinter.ui.generation.CardGenerationViewModel
 import com.alkamel.cardprinter.ui.login.LoginViewModel
+import com.alkamel.cardprinter.ui.networkdevices.NetworkDevicesViewModel
 import com.alkamel.cardprinter.ui.packages.PackagesViewModel
 import com.alkamel.cardprinter.ui.printpreview.PrintPreviewViewModel
 import com.alkamel.cardprinter.ui.reports.ReportsViewModel
@@ -50,6 +51,8 @@ class AlkamelViewModelFactory(
                 PrintPreviewViewModel(app.repository, app.preferencesManager) as T
             modelClass.isAssignableFrom(AppSettingsViewModel::class.java) ->
                 AppSettingsViewModel(app.preferencesManager, app.licenseManager) as T
+            modelClass.isAssignableFrom(NetworkDevicesViewModel::class.java) ->
+                NetworkDevicesViewModel(app.applicationContext, app.repository) as T
             else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
         }
     }

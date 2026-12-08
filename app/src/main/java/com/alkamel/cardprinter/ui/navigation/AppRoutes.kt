@@ -16,4 +16,5 @@ object AppRoutes {
     const val PACKAGES = "packages"
     const val PRINT_PREVIEW = "print_preview"
     const val SETTINGS = "settings"
+    const val NETWORK_DEVICES = "network_devices"
 }
