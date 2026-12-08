@@ -1,0 +1,549 @@
+package com.alkamel.cardprinter.data.mikrotik
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.EOFException
+import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+
+data class RouterMaintenancePresence(
+    val schedulerExists: Boolean,
+    val scriptExists: Boolean,
+    val schedulerId: String? = null,
+    val scriptId: String? = null,
+    val scriptNeedsUpgrade: Boolean = false
+) {
+    val bothExist: Boolean get() = schedulerExists && scriptExists
+    val bothUpToDate: Boolean get() = bothExist && !scriptNeedsUpgrade
+}
+
+sealed class MaintenanceInstallResult {
+    data class AlreadyExists(
+        val message: String = MikrotikMaintenanceManager.MSG_COMMANDS_ALREADY_EXIST,
+        val presence: RouterMaintenancePresence
+    ) : MaintenanceInstallResult()
+
+    data class Installed(
+        val message: String,
+        val addedScheduler: Boolean,
+        val addedScript: Boolean,
+        val presence: RouterMaintenancePresence
+    ) : MaintenanceInstallResult()
+
+    data class Failure(
+        val errorMessage: String
+    ) : MaintenanceInstallResult()
+}
+
+sealed class MaintenanceRunResult {
+    data class Success(
+        val message: String,
+        val autoInstalledMissingCommands: Boolean = false,
+        val disconnectedDuringReboot: Boolean = false
+    ) : MaintenanceRunResult()
+
+    data class Failure(
+        val errorMessage: String
+    ) : MaintenanceRunResult()
+}
+
+/**
+ * Real MikroTik RouterOS Binary API manager for router maintenance:
+ * 1. Verifies/installs once the startup Hotspot re-enable Scheduler (`hotspot enable`)
+ *    and the User Manager maintenance Script (`Al-Kamel-maintenance`).
+ * 2. Executes immediate maintenance on demand via `/system/script/run` after explicit user confirmation.
+ */
+object MikrotikMaintenanceManager {
+
+    const val SCHEDULER_NAME = "hotspot enable"
+    const val SCHEDULER_START_TIME = "startup"
+    const val SCHEDULER_ON_EVENT =
+        "/ip hotspot disable [find];\n" +
+            ":delay 60s;\n" +
+            "/ip hotspot enable [find];"
+
+    const val SCRIPT_NAME = "Al-Kamel-maintenance"
+    const val SCRIPT_SOURCE =
+        "/ip hotspot disable [find];\n" +
+            "/tool user-manager user remove [find where !actual-profile and uptime-used>0s];\n" +
+            "/tool user-manager session close-session [find];\n" +
+            "/tool user-manager session remove [find];\n" +
+            "/tool user-manager log remove [find];\n" +
+            "/tool user-manager database rebuild;\n" +
+            ":delay 20s;\n" +
+            "/tool user-manager database rebuild-log;\n" +
+            ":delay 20s;\n" +
+            "/system reboot;"
+
+    const val MSG_COMMANDS_ALREADY_EXIST = "الأوامر موجودة في الروتر"
+
+    private const val CONNECT_TIMEOUT_MS = 8_000
+    private const val COMMAND_TIMEOUT_MS = 20_000
+    private const val RUN_SCRIPT_TIMEOUT_MS = 55_000
+
+    fun validateCredentials(credentials: MikrotikCredentials?): String? {
+        if (credentials == null) {
+            return "لا توجد إعدادات اتصال براوتر المايكروتيك. يرجى تسجيل الدخول إلى الراوتر أولاً."
+        }
+        if (credentials.host.trim().isEmpty()) {
+            return "عنوان IP أو Host للراوتر غير مضبوط. يرجى إكمال إعدادات اتصال المايكروتيك أولاً."
+        }
+        if (credentials.port !in 1..65535) {
+            return "رقم منفذ MikroTik API غير صالح (${credentials.port}). المنفذ الافتراضي هو 8728."
+        }
+        if (credentials.username.trim().isEmpty()) {
+            return "اسم مستخدم المايكروتيك غير مضبوط. يرجى إكمال بيانات تسجيل الدخول للراوتر أولاً."
+        }
+        return null
+    }
+
+    /**
+     * Checks live RouterOS `/system/scheduler/print` and `/system/script/print`
+     * to determine whether both maintenance commands already exist on the router.
+     */
+    suspend fun checkCommandsPresence(
+        credentials: MikrotikCredentials
+    ): Result<RouterMaintenancePresence> = withContext(Dispatchers.IO) {
+        validateCredentials(credentials)?.let { err ->
+            return@withContext Result.failure(IllegalArgumentException(err))
+        }
+        val client = MikrotikApiClient(
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = COMMAND_TIMEOUT_MS
+        )
+        try {
+            val loginRes = client.connectAndLogin(credentials)
+            if (loginRes.isFailure) {
+                return@withContext Result.failure(
+                    loginRes.exceptionOrNull() ?: IOException("تعذر الاتصال براوتر المايكروتيك.")
+                )
+            }
+            queryPresenceInternal(client)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            client.close()
+        }
+    }
+
+    /**
+     * Connects to the router, checks if `hotspot enable` (Scheduler) and `Al-Kamel-maintenance`
+     * (Script) already exist:
+     * - If BOTH exist: does NOT re-add them and returns [MaintenanceInstallResult.AlreadyExists]
+     *   with message «الأوامر موجودة في الروتر».
+     * - Otherwise: adds only the missing item(s) once, re-queries the router to verify installation,
+     *   and returns [MaintenanceInstallResult.Installed].
+     */
+    suspend fun installMaintenanceCommandsOnce(
+        credentials: MikrotikCredentials,
+        onStatusStep: (String) -> Unit = {}
+    ): MaintenanceInstallResult = withContext(Dispatchers.IO) {
+        validateCredentials(credentials)?.let { err ->
+            return@withContext MaintenanceInstallResult.Failure(err)
+        }
+        val client = MikrotikApiClient(
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = COMMAND_TIMEOUT_MS
+        )
+        try {
+            onStatusStep("جارٍ الاتصال براوتر المايكروتيك...")
+            val loginRes = client.connectAndLogin(credentials)
+            if (loginRes.isFailure) {
+                return@withContext MaintenanceInstallResult.Failure(
+                    loginRes.exceptionOrNull()?.localizedMessage ?: "تعذر الاتصال براوتر المايكروتيك."
+                )
+            }
+
+            onStatusStep("جارٍ التحقق من وجود أوامر الصيانة في الراوتر...")
+            val initialPresence = queryPresenceInternal(client).getOrElse { err ->
+                return@withContext MaintenanceInstallResult.Failure(
+                    err.localizedMessage ?: "تعذر قراءة قائمة السكربتات والمجدول من الراوتر."
+                )
+            }
+
+            if (initialPresence.bothUpToDate) {
+                return@withContext MaintenanceInstallResult.AlreadyExists(
+                    message = MSG_COMMANDS_ALREADY_EXIST,
+                    presence = initialPresence
+                )
+            }
+
+            var addedScheduler = false
+            var addedScript = false
+            var updatedLegacyScript = false
+
+            if (!initialPresence.schedulerExists) {
+                onStatusStep("جارٍ إضافة مجدول تفعيل الهوتسبوت ($SCHEDULER_NAME)...")
+                val addSchedulerRes = client.execute(
+                    command = "/system/scheduler/add",
+                    params = listOf(
+                        "=name=$SCHEDULER_NAME",
+                        "=start-time=$SCHEDULER_START_TIME",
+                        "=on-event=$SCHEDULER_ON_EVENT"
+                    ),
+                    timeoutMs = COMMAND_TIMEOUT_MS
+                )
+                val schedCmd = addSchedulerRes.getOrElse { err ->
+                    return@withContext MaintenanceInstallResult.Failure(
+                        err.localizedMessage ?: "تعذر إضافة المجدول ($SCHEDULER_NAME) إلى الراوتر."
+                    )
+                }
+                if (!schedCmd.isSuccess) {
+                    return@withContext MaintenanceInstallResult.Failure(
+                        "رفض الراوتر إضافة المجدول ($SCHEDULER_NAME): ${schedCmd.trapMessage}"
+                    )
+                }
+                addedScheduler = true
+            }
+
+            if (!initialPresence.scriptExists) {
+                onStatusStep("جارٍ إضافة سكربت الصيانة ($SCRIPT_NAME)...")
+                val addScriptRes = client.execute(
+                    command = "/system/script/add",
+                    params = listOf(
+                        "=name=$SCRIPT_NAME",
+                        "=source=$SCRIPT_SOURCE"
+                    ),
+                    timeoutMs = COMMAND_TIMEOUT_MS
+                )
+                val scriptCmd = addScriptRes.getOrElse { err ->
+                    return@withContext MaintenanceInstallResult.Failure(
+                        err.localizedMessage ?: "تعذر إضافة سكربت الصيانة ($SCRIPT_NAME) إلى الراوتر."
+                    )
+                }
+                if (!scriptCmd.isSuccess) {
+                    return@withContext MaintenanceInstallResult.Failure(
+                        "رفض الراوتر إضافة سكربت الصيانة ($SCRIPT_NAME): ${scriptCmd.trapMessage}"
+                    )
+                }
+                addedScript = true
+            } else if (initialPresence.scriptNeedsUpgrade && !initialPresence.scriptId.isNullOrBlank()) {
+                onStatusStep("جارٍ تحديث سكربت الصيانة ($SCRIPT_NAME) وإزالة أسطر /y القديمة...")
+                val updateScriptRes = client.execute(
+                    command = "/system/script/set",
+                    params = listOf(
+                        "=.id=${initialPresence.scriptId}",
+                        "=source=$SCRIPT_SOURCE"
+                    ),
+                    timeoutMs = COMMAND_TIMEOUT_MS
+                )
+                val updateCmd = updateScriptRes.getOrElse { err ->
+                    return@withContext MaintenanceInstallResult.Failure(
+                        err.localizedMessage ?: "تعذر تحديث سكربت الصيانة ($SCRIPT_NAME) على الراوتر."
+                    )
+                }
+                if (!updateCmd.isSuccess) {
+                    return@withContext MaintenanceInstallResult.Failure(
+                        "رفض الراوتر تحديث سكربت الصيانة ($SCRIPT_NAME): ${updateCmd.trapMessage}"
+                    )
+                }
+                updatedLegacyScript = true
+            }
+
+            onStatusStep("جارٍ التحقق الفعلي من حفظ الأوامر في الراوتر...")
+            val verifiedPresence = queryPresenceInternal(client).getOrElse { err ->
+                return@withContext MaintenanceInstallResult.Failure(
+                    err.localizedMessage ?: "تم إرسال الأوامر ولكن تعذر التحقق من وجودها في الراوتر."
+                )
+            }
+
+            if (!verifiedPresence.bothUpToDate) {
+                return@withContext MaintenanceInstallResult.Failure(
+                    "لم يتم العثور على جميع أوامر الصيانة المحدثة بعد الإضافة. تأكد من صلاحيات المستخدم (write/policy) على الراوتر."
+                )
+            }
+
+            val successMsg = when {
+                addedScheduler && addedScript ->
+                    "تمت إضافة أوامر الصيانة (Scheduler + Script) إلى الراوتر والتحقق من وجودها بنجاح."
+                updatedLegacyScript && addedScheduler ->
+                    "تمت إضافة مجدول ($SCHEDULER_NAME) وتحديث سكربت ($SCRIPT_NAME) بنجاح."
+                updatedLegacyScript ->
+                    "تم تحديث سكربت الصيانة ($SCRIPT_NAME) على الراوتر وإصلاح أوامر إعادة التشغيل بنجاح."
+                addedScheduler ->
+                    "تمت إضافة مجدول ($SCHEDULER_NAME) بنجاح والتحقق من اكتمال أوامر الصيانة في الراوتر."
+                else ->
+                    "تمت إضافة سكربت ($SCRIPT_NAME) بنجاح والتحقق من اكتمال أوامر الصيانة في الراوتر."
+            }
+
+            MaintenanceInstallResult.Installed(
+                message = successMsg,
+                addedScheduler = addedScheduler,
+                addedScript = addedScript,
+                presence = verifiedPresence
+            )
+        } catch (e: Exception) {
+            MaintenanceInstallResult.Failure(
+                e.localizedMessage ?: "حدث خطأ غير متوقع أثناء إضافة أوامر الصيانة."
+            )
+        } finally {
+            client.close()
+        }
+    }
+
+    /**
+     * Executes immediate router maintenance via RouterOS API:
+     * 1. Connects to the active router and ensures both `hotspot enable` and `Al-Kamel-maintenance`
+     *    are present (installing any missing piece first so Hotspot always auto-re-enables after reboot).
+     * 2. Runs `Al-Kamel-maintenance` via `/system/script/run`.
+     * 3. Handles the expected connection drop/timeout caused by Hotspot disable & `/system reboot` cleanly.
+     */
+    suspend fun runMaintenanceNow(
+        credentials: MikrotikCredentials,
+        onStatusStep: (String) -> Unit = {}
+    ): MaintenanceRunResult = withContext(Dispatchers.IO) {
+        validateCredentials(credentials)?.let { err ->
+            return@withContext MaintenanceRunResult.Failure(err)
+        }
+        val client = MikrotikApiClient(
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = COMMAND_TIMEOUT_MS
+        )
+        try {
+            onStatusStep("جارٍ الاتصال براوتر المايكروتيك...")
+            val loginRes = client.connectAndLogin(credentials)
+            if (loginRes.isFailure) {
+                return@withContext MaintenanceRunResult.Failure(
+                    loginRes.exceptionOrNull()?.localizedMessage ?: "تعذر الاتصال براوتر المايكروتيك."
+                )
+            }
+
+            onStatusStep("جارٍ فحص جاهزية أوامر الصيانة على الراوتر...")
+            var presence = queryPresenceInternal(client).getOrElse { err ->
+                return@withContext MaintenanceRunResult.Failure(
+                    err.localizedMessage ?: "تعذر فحص السكربتات على الراوتر."
+                )
+            }
+
+            var autoInstalled = false
+            if (!presence.schedulerExists) {
+                onStatusStep("جارٍ تهيئة مجدول تفعيل الهوتسبوت ($SCHEDULER_NAME) قبل الصيانة...")
+                val schedRes = client.execute(
+                    command = "/system/scheduler/add",
+                    params = listOf(
+                        "=name=$SCHEDULER_NAME",
+                        "=start-time=$SCHEDULER_START_TIME",
+                        "=on-event=$SCHEDULER_ON_EVENT"
+                    ),
+                    timeoutMs = COMMAND_TIMEOUT_MS
+                ).getOrElse { err ->
+                    return@withContext MaintenanceRunResult.Failure(
+                        err.localizedMessage ?: "تعذر إضافة مجدول تفعيل الهوتسبوت قبل الصيانة."
+                    )
+                }
+                if (!schedRes.isSuccess) {
+                    return@withContext MaintenanceRunResult.Failure(
+                        "رفض الراوتر إضافة المجدول ($SCHEDULER_NAME): ${schedRes.trapMessage}"
+                    )
+                }
+                autoInstalled = true
+            }
+
+            if (!presence.scriptExists) {
+                onStatusStep("جارٍ تهيئة سكربت الصيانة ($SCRIPT_NAME) قبل التشغيل...")
+                val scriptRes = client.execute(
+                    command = "/system/script/add",
+                    params = listOf(
+                        "=name=$SCRIPT_NAME",
+                        "=source=$SCRIPT_SOURCE"
+                    ),
+                    timeoutMs = COMMAND_TIMEOUT_MS
+                ).getOrElse { err ->
+                    return@withContext MaintenanceRunResult.Failure(
+                        err.localizedMessage ?: "تعذر إضافة سكربت الصيانة قبل التشغيل."
+                    )
+                }
+                if (!scriptRes.isSuccess) {
+                    return@withContext MaintenanceRunResult.Failure(
+                        "رفض الراوتر إضافة سكربت الصيانة ($SCRIPT_NAME): ${scriptRes.trapMessage}"
+                    )
+                }
+                autoInstalled = true
+            } else if (presence.scriptNeedsUpgrade && !presence.scriptId.isNullOrBlank()) {
+                onStatusStep("جارٍ تحديث سكربت الصيانة ($SCRIPT_NAME) على الراوتر قبل التنفيذ...")
+                val setRes = client.execute(
+                    command = "/system/script/set",
+                    params = listOf(
+                        "=.id=${presence.scriptId}",
+                        "=source=$SCRIPT_SOURCE"
+                    ),
+                    timeoutMs = COMMAND_TIMEOUT_MS
+                ).getOrElse { err ->
+                    return@withContext MaintenanceRunResult.Failure(
+                        err.localizedMessage ?: "تعذر تحديث سكربت الصيانة قبل التشغيل."
+                    )
+                }
+                if (!setRes.isSuccess) {
+                    return@withContext MaintenanceRunResult.Failure(
+                        "رفض الراوتر تحديث سكربت الصيانة ($SCRIPT_NAME): ${setRes.trapMessage}"
+                    )
+                }
+                autoInstalled = true
+            }
+
+            if (autoInstalled || presence.scriptId.isNullOrBlank()) {
+                presence = queryPresenceInternal(client).getOrElse { err ->
+                    return@withContext MaintenanceRunResult.Failure(
+                        err.localizedMessage ?: "تعذر التحقق من سكربت الصيانة قبل التشغيل."
+                    )
+                }
+            }
+
+            val scriptTarget = presence.scriptId?.takeIf { it.isNotBlank() } ?: SCRIPT_NAME
+            onStatusStep("جارٍ إرسال أوامر الصيانة وإعادة التشغيل إلى الراوتر...")
+
+            val runRes = client.execute(
+                command = "/system/script/run",
+                params = listOf("=.id=$scriptTarget"),
+                timeoutMs = RUN_SCRIPT_TIMEOUT_MS,
+                autoReconnect = false
+            )
+
+            // Close cached telemetry socket cleanly since the router is performing maintenance & rebooting
+            MikrotikSyncManager.closeTelemetryConnection()
+
+            if (runRes.isSuccess) {
+                val cmdResult = runRes.getOrThrow()
+                if (cmdResult.isSuccess) {
+                    return@withContext MaintenanceRunResult.Success(
+                        message = "تم إرسال أوامر الصيانة وإعادة التشغيل إلى الراوتر ($SCRIPT_NAME) بنجاح. يقوم الراوتر الآن بتنظيف User Manager وإعادة بناء القاعدة ثم إعادة التشغيل تلقائياً.",
+                        autoInstalledMissingCommands = autoInstalled,
+                        disconnectedDuringReboot = false
+                    )
+                }
+
+                // Fallback: some RouterOS builds accept =number= instead of =.id=
+                if (cmdResult.trapMessage.orEmpty().contains("no such item", ignoreCase = true) ||
+                    cmdResult.trapMessage.orEmpty().contains("parameter", ignoreCase = true)
+                ) {
+                    val fallbackRes = client.execute(
+                        command = "/system/script/run",
+                        params = listOf("=number=$SCRIPT_NAME"),
+                        timeoutMs = RUN_SCRIPT_TIMEOUT_MS,
+                        autoReconnect = false
+                    )
+                    if (fallbackRes.isSuccess && fallbackRes.getOrThrow().isSuccess) {
+                        return@withContext MaintenanceRunResult.Success(
+                            message = "تم إرسال وتنفيذ أمر الصيانة ($SCRIPT_NAME) بنجاح. يقوم الراوتر الآن بالتنظيف وإعادة التشغيل.",
+                            autoInstalledMissingCommands = autoInstalled,
+                            disconnectedDuringReboot = false
+                        )
+                    }
+                    if (fallbackRes.isFailure && isExpectedRebootDisconnect(fallbackRes.exceptionOrNull())) {
+                        return@withContext MaintenanceRunResult.Success(
+                            message = "بدأت الصيانة بالفعل وانقطع الاتصال كما هو متوقع أثناء تعطيل الهوتسبوت وإعادة تشغيل الراوتر. ستعود الخدمة تلقائياً بعد التشغيل.",
+                            autoInstalledMissingCommands = autoInstalled,
+                            disconnectedDuringReboot = true
+                        )
+                    }
+                }
+
+                // If RouterOS sent !fatal because it is shutting down/rebooting right after starting script
+                if (cmdResult.trapMessage.orEmpty().contains("!fatal", ignoreCase = true) ||
+                    cmdResult.trapMessage.orEmpty().contains("reboot", ignoreCase = true)
+                ) {
+                    return@withContext MaintenanceRunResult.Success(
+                        message = "بدأت الصيانة بالفعل ويقوم الراوتر الآن بإعادة التشغيل. ستعود الخدمة تلقائياً بعد التشغيل.",
+                        autoInstalledMissingCommands = autoInstalled,
+                        disconnectedDuringReboot = true
+                    )
+                }
+
+                return@withContext MaintenanceRunResult.Failure(
+                    "رفض الراوتر تشغيل سكربت الصيانة: ${cmdResult.trapMessage}"
+                )
+            }
+
+            val err = runRes.exceptionOrNull()
+            if (isExpectedRebootDisconnect(err)) {
+                return@withContext MaintenanceRunResult.Success(
+                    message = "بدأت الصيانة بالفعل وانقطع الاتصال كما هو متوقع أثناء تعطيل الهوتسبوت وإعادة بناء قاعدة البيانات وإعادة تشغيل الراوتر. ستعود الخدمة تلقائياً بعد التشغيل.",
+                    autoInstalledMissingCommands = autoInstalled,
+                    disconnectedDuringReboot = true
+                )
+            }
+
+            MaintenanceRunResult.Failure(
+                err?.localizedMessage ?: "تعذر تنفيذ الصيانة على الراوتر."
+            )
+        } catch (e: Exception) {
+            if (isExpectedRebootDisconnect(e)) {
+                MaintenanceRunResult.Success(
+                    message = "بدأت الصيانة بالفعل وانقطع الاتصال أثناء إعادة تشغيل الراوتر. ستعود الخدمة تلقائياً بعد التشغيل.",
+                    autoInstalledMissingCommands = false,
+                    disconnectedDuringReboot = true
+                )
+            } else {
+                MaintenanceRunResult.Failure(
+                    e.localizedMessage ?: "حدث خطأ غير متوقع أثناء تنفيذ الصيانة."
+                )
+            }
+        } finally {
+            client.close()
+        }
+    }
+
+    private suspend fun queryPresenceInternal(
+        client: MikrotikApiClient
+    ): Result<RouterMaintenancePresence> {
+        val schedPrint = client.execute(
+            command = "/system/scheduler/print",
+            timeoutMs = COMMAND_TIMEOUT_MS
+        ).getOrElse { return Result.failure(it) }
+
+        if (!schedPrint.isSuccess) {
+            return Result.failure(
+                IOException("تعذر قراءة Scheduler من الراوتر: ${schedPrint.trapMessage}")
+            )
+        }
+
+        val scriptPrint = client.execute(
+            command = "/system/script/print",
+            timeoutMs = COMMAND_TIMEOUT_MS
+        ).getOrElse { return Result.failure(it) }
+
+        if (!scriptPrint.isSuccess) {
+            return Result.failure(
+                IOException("تعذر قراءة Scripts من الراوتر: ${scriptPrint.trapMessage}")
+            )
+        }
+
+        val matchedScheduler = schedPrint.records.firstOrNull { rec ->
+            rec["name"]?.trim() == SCHEDULER_NAME
+        }
+        val matchedScript = scriptPrint.records.firstOrNull { rec ->
+            rec["name"]?.trim() == SCRIPT_NAME
+        }
+        val existingScriptSource = matchedScript?.get("source").orEmpty()
+        val hasLegacyBrokenSyntax = matchedScript != null && (
+            existingScriptSource.contains("/y") ||
+                existingScriptSource.contains("/delay ")
+            )
+
+        return Result.success(
+            RouterMaintenancePresence(
+                schedulerExists = matchedScheduler != null,
+                scriptExists = matchedScript != null,
+                schedulerId = matchedScheduler?.get(".id"),
+                scriptId = matchedScript?.get(".id"),
+                scriptNeedsUpgrade = hasLegacyBrokenSyntax
+            )
+        )
+    }
+
+    private fun isExpectedRebootDisconnect(error: Throwable?): Boolean {
+        if (error == null) return false
+        val root = error.cause ?: error
+        if (root is EOFException || root is SocketException || root is SocketTimeoutException) {
+            return true
+        }
+        val msg = error.message.orEmpty().lowercase()
+        return msg.contains("eof") ||
+            msg.contains("reset") ||
+            msg.contains("closed") ||
+            msg.contains("timed out") ||
+            msg.contains("انقطع الاتصال") ||
+            msg.contains("انتهت مهلة")
+    }
+}

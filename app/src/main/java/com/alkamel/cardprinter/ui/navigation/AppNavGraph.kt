@@ -35,6 +35,8 @@ import com.alkamel.cardprinter.ui.generation.CardGenerationScreen
 import com.alkamel.cardprinter.ui.generation.CardGenerationViewModel
 import com.alkamel.cardprinter.ui.login.LoginScreen
 import com.alkamel.cardprinter.ui.login.LoginViewModel
+import com.alkamel.cardprinter.ui.maintenance.MaintenanceScreen
+import com.alkamel.cardprinter.ui.maintenance.MaintenanceViewModel
 import com.alkamel.cardprinter.ui.networkdevices.NetworkDevicesScreen
 import com.alkamel.cardprinter.ui.networkdevices.NetworkDevicesViewModel
 import com.alkamel.cardprinter.ui.packages.PackagesScreen
@@ -256,6 +258,14 @@ fun AppNavGraph() {
         composable(AppRoutes.NETWORK_DEVICES) {
             val vm: NetworkDevicesViewModel = viewModel(factory = factory)
             NetworkDevicesScreen(
+                viewModel = vm,
+                onNavigateBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(AppRoutes.MAINTENANCE) {
+            val vm: MaintenanceViewModel = viewModel(factory = factory)
+            MaintenanceScreen(
                 viewModel = vm,
                 onNavigateBack = { navController.popBackStack() }
             )

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Assessment
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CreditCard
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Leaderboard
@@ -197,6 +198,13 @@ fun DashboardScreen(
                 icon = Icons.Rounded.Palette,
                 accentColor = ext.reportBlue,
                 route = AppRoutes.CARD_DESIGNER
+            ),
+            DashboardTile(
+                title = "الصيانة",
+                subtitle = "صيانة الراوتر وإضافة الأوامر",
+                icon = Icons.Rounded.Build,
+                accentColor = Color(0xFF0EA5E9),
+                route = AppRoutes.MAINTENANCE
             ),
             DashboardTile(
                 title = "الإعدادات",
@@ -524,6 +532,17 @@ fun DashboardScreen(
                     modifier = Modifier.clickable {
                         showQuickActionsSheet = false
                         onNavigate(AppRoutes.NETWORK_DEVICES)
+                    }
+                )
+                ListItem(
+                    headlineContent = { Text("الصيانة", fontWeight = FontWeight.Bold) },
+                    supportingContent = {
+                        Text("الصيانة الفورية للراوتر أو إضافة أوامر الصيانة إلى المايكروتيك")
+                    },
+                    leadingContent = { Icon(Icons.Rounded.Build, contentDescription = null, tint = Color(0xFF0EA5E9)) },
+                    modifier = Modifier.clickable {
+                        showQuickActionsSheet = false
+                        onNavigate(AppRoutes.MAINTENANCE)
                     }
                 )
                 ListItem(
