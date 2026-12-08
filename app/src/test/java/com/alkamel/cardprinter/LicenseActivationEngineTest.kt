@@ -287,20 +287,55 @@ class LicenseActivationEngineTest {
     }
 
     @Test
-    fun activationEmailHelper_containsDeviceIdAndPlan_andLoginDefaultsHaveNoPrivateRouterData() {
-        val deviceId = DeviceIdGenerator.generateDeviceIdFromRaw("gmail-test-device-1")
-        val lifetimeSubject = com.alkamel.cardprinter.ui.activation.ActivationEmailHelper
-            .buildActivationEmailSubject(deviceId, com.alkamel.cardprinter.ui.activation.RequestedPlanOption.LIFETIME)
-        val lifetimeBody = com.alkamel.cardprinter.ui.activation.ActivationEmailHelper
-            .buildActivationEmailBody(deviceId, com.alkamel.cardprinter.ui.activation.RequestedPlanOption.LIFETIME, "TestPhone")
-        val expiringBody = com.alkamel.cardprinter.ui.activation.ActivationEmailHelper
-            .buildActivationEmailBody(deviceId, com.alkamel.cardprinter.ui.activation.RequestedPlanOption.EXPIRING, "TestPhone")
+    fun activationWhatsAppHelper_buildsStructuredMessageAndUrl_andLoginDefaultsHaveNoPrivateRouterData() {
+        val deviceId = DeviceIdGenerator.generateDeviceIdFromRaw("whatsapp-test-device-1")
+        val lifetimeMessage = com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper
+            .buildActivationMessage(
+                deviceId = deviceId,
+                plan = com.alkamel.cardprinter.ui.activation.RequestedPlanOption.LIFETIME,
+                deviceModel = "TestPhone"
+            )
+        val expiringMessage = com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper
+            .buildActivationMessage(
+                deviceId = deviceId,
+                plan = com.alkamel.cardprinter.ui.activation.RequestedPlanOption.EXPIRING,
+                deviceModel = "TestPhone"
+            )
 
-        assertTrue(lifetimeSubject.contains(deviceId))
-        assertTrue(lifetimeBody.contains(deviceId))
-        assertTrue(lifetimeBody.contains("LIFETIME"))
-        assertTrue(expiringBody.contains(deviceId))
-        assertTrue(expiringBody.contains("EXPIRING"))
+        assertTrue(lifetimeMessage.contains("الكامل-طباعة الكروت"))
+        assertTrue(lifetimeMessage.contains(deviceId))
+        assertTrue(lifetimeMessage.contains("LIFETIME"))
+        assertTrue(expiringMessage.contains("الكامل-طباعة الكروت"))
+        assertTrue(expiringMessage.contains(deviceId))
+        assertTrue(expiringMessage.contains("EXPIRING"))
+
+        // التحقق من تنظيف رقم الواتساب (رموز، أصفار دولية، وأرقام عربية)
+        assertEquals(
+            "967771234567",
+            com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.sanitizePhoneNumber("+967 771-234-567")
+        )
+        assertEquals(
+            "967771234567",
+            com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.sanitizePhoneNumber("00967٧٧١٢٣٤٥٦٧")
+        )
+
+        val directUrl = com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.buildWhatsAppUrl(
+            deviceId = deviceId,
+            plan = com.alkamel.cardprinter.ui.activation.RequestedPlanOption.LIFETIME,
+            sellerPhone = "+967 771 234 567",
+            deviceModel = "TestPhone"
+        )
+        assertTrue(directUrl.startsWith("https://api.whatsapp.com/send?phone=967771234567&text="))
+        assertTrue(directUrl.contains(deviceId))
+
+        val genericUrl = com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.buildWhatsAppUrl(
+            deviceId = deviceId,
+            plan = com.alkamel.cardprinter.ui.activation.RequestedPlanOption.EXPIRING,
+            sellerPhone = "",
+            deviceModel = "TestPhone"
+        )
+        assertTrue(genericUrl.startsWith("https://api.whatsapp.com/send?text="))
+        assertFalse(genericUrl.contains("phone="))
 
         val loginDefaults = com.alkamel.cardprinter.ui.login.LoginUiState()
         assertEquals("", loginDefaults.networkName)

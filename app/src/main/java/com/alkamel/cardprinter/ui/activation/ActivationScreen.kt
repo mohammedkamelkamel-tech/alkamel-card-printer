@@ -20,10 +20,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.LockClock
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -147,7 +147,7 @@ fun ActivationScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "أرسل معرّف جهازك عبر Gmail لاستلام كود التفعيل، ثم يعمل التطبيق بدون إنترنت",
+                        text = "أرسل معرّف جهازك عبر واتساب لاستلام كود التفعيل، ثم يعمل التطبيق بدون إنترنت",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFCBD5E1),
                         textAlign = TextAlign.Center
@@ -290,7 +290,7 @@ fun ActivationScreen(
                     }
                 }
 
-                // البطاقة 2: اختيار الباقة وإرسال طلب التفعيل عبر Gmail
+                // البطاقة 2: اختيار الباقة وإرسال طلب التفعيل عبر واتساب
                 Card(
                     shape = RoundedCornerShape(18.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -306,12 +306,12 @@ fun ActivationScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Email,
+                                imageVector = Icons.AutoMirrored.Rounded.Chat,
                                 contentDescription = null,
                                 tint = ext.voucherGreen
                             )
                             Text(
-                                text = "2. طلب التفعيل عبر Gmail",
+                                text = "2. طلب التفعيل عبر واتساب",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -319,7 +319,7 @@ fun ActivationScreen(
                         }
 
                         Text(
-                            text = "اختر نوع الباقة المطلوبة ثم اضغط على زر الإرسال لفتح تطبيق Gmail برسالة جاهزة تتضمن معرّف جهازك.",
+                            text = "اختر نوع الباقة المطلوبة ثم اضغط على زر الإرسال لفتح محادثة واتساب برسالة جاهزة تتضمن معرّف جهازك.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -374,12 +374,12 @@ fun ActivationScreen(
 
                         Button(
                             onClick = {
-                                val launched = ActivationEmailHelper.launchGmailActivationRequest(
+                                val launchResult = ActivationWhatsAppHelper.launchWhatsAppActivationRequest(
                                     context = context,
                                     deviceId = state.deviceId,
                                     plan = state.selectedPlan
                                 )
-                                viewModel.onEmailLaunchFinished(launched)
+                                viewModel.onWhatsAppLaunchFinished(launchResult)
                             },
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -391,13 +391,13 @@ fun ActivationScreen(
                                 .height(50.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Email,
+                                imageVector = Icons.AutoMirrored.Rounded.Chat,
                                 contentDescription = null,
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "إرسال طلب التفعيل عبر Gmail",
+                                text = "إرسال طلب التفعيل عبر واتساب",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )

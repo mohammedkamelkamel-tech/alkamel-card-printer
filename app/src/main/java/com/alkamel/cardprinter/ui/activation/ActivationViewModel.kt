@@ -98,12 +98,36 @@ class ActivationViewModel(
         _uiState.update { it.copy(snackbarMessage = "تم نسخ معرّف الجهاز بنجاح.") }
     }
 
-    fun onEmailLaunchFinished(launched: Boolean) {
-        if (!launched) {
-            _uiState.update {
-                it.copy(
-                    errorMessage = "لم يتم العثور على تطبيق بريد إلكتروني (Gmail) على الجهاز. يمكنك نسخ معرّف الجهاز وإرساله يدوياً إلى: ${ActivationEmailHelper.SELLER_GMAIL_ADDRESS}"
+    fun onWhatsAppLaunchFinished(result: WhatsAppLaunchResult) {
+        when (result) {
+            WhatsAppLaunchResult.OPENED_WHATSAPP,
+            WhatsAppLaunchResult.OPENED_WHATSAPP_BUSINESS -> {
+                _uiState.update { it.copy(errorMessage = null) }
+            }
+
+            WhatsAppLaunchResult.OPENED_SHARE_SHEET -> {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = null,
+                        snackbarMessage = "تطبيق واتساب غير مثبت على هذا الجهاز؛ تم فتح نافذة المشاركة لإرسال طلب التفعيل."
+                    )
+                }
+            }
+
+            WhatsAppLaunchResult.FAILED -> {
+                val cleanPhone = ActivationWhatsAppHelper.sanitizePhoneNumber(
+                    ActivationWhatsAppHelper.SELLER_WHATSAPP_NUMBER
                 )
+                val phoneHint = if (cleanPhone.isNotEmpty()) {
+                    " وإرساله يدوياً عبر واتساب إلى الرقم: +$cleanPhone"
+                } else {
+                    " وإرساله يدوياً إلى البائع عبر واتساب."
+                }
+                _uiState.update {
+                    it.copy(
+                        errorMessage = "تطبيق واتساب غير مثبت على هذا الجهاز ولم يتم العثور على تطبيق مشاركة متاح. يمكنك نسخ معرّف الجهاز$phoneHint"
+                    )
+                }
             }
         }
     }
