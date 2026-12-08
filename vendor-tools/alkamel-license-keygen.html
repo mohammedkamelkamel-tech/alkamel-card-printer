@@ -6,27 +6,31 @@
   <title>مولّد أكواد التفعيل وسجل الزبائن — الكامل-طباعة الكروت</title>
   <style>
     :root {
-      --bg-canvas: #f4f6f9;
-      --bg-surface: #ffffff;
-      --bg-subtle: #f8fafc;
-      --border-hairline: #e2e8f0;
-      --border-strong: #cbd5e1;
-      --text-primary: #0f172a;
-      --text-secondary: #475569;
-      --text-muted: #64748b;
-      --accent-primary: #1d4ed8;
-      --accent-primary-hover: #1e40af;
-      --accent-soft: #eff6ff;
-      --semantic-green: #15803d;
-      --semantic-green-hover: #166534;
-      --semantic-green-soft: #f0fdf4;
-      --semantic-amber: #b45309;
-      --semantic-amber-soft: #fffbeb;
-      --semantic-red: #b91c1c;
-      --semantic-red-soft: #fef2f2;
-      --radius-lg: 14px;
-      --radius-md: 10px;
-      --radius-sm: 8px;
+      color-scheme: dark;
+      --bg-canvas: #09111f;
+      --bg-topbar: #060c17;
+      --bg-surface: #111c30;
+      --bg-surface-elevated: #17253e;
+      --bg-input: #0d1627;
+      --border-hairline: #22324f;
+      --border-strong: #32476b;
+      --text-primary: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --accent-primary: #2563eb;
+      --accent-primary-hover: #1d4ed8;
+      --accent-glow: rgba(37, 99, 235, 0.16);
+      --accent-text: #60a5fa;
+      --semantic-green: #16a34a;
+      --semantic-green-hover: #15803d;
+      --semantic-green-soft: rgba(22, 163, 74, 0.16);
+      --semantic-green-text: #4ade80;
+      --semantic-red: #dc2626;
+      --semantic-red-soft: rgba(220, 38, 38, 0.16);
+      --semantic-red-text: #f87171;
+      --radius-lg: 16px;
+      --radius-md: 12px;
+      --radius-sm: 9px;
       --font-sans: "Segoe UI", Tahoma, "Noto Kufi Arabic", "Cairo", system-ui, -apple-system, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     }
@@ -38,7 +42,7 @@
     body {
       margin: 0;
       min-height: 100vh;
-      background: var(--bg-canvas);
+      background: radial-gradient(circle at top center, #13223d 0%, var(--bg-canvas) 55%);
       color: var(--text-primary);
       font-family: var(--font-sans);
       line-height: 1.6;
@@ -46,13 +50,13 @@
     }
 
     .topbar {
-      background: #0f172a;
-      color: #ffffff;
-      border-bottom: 1px solid #1e293b;
+      background: var(--bg-topbar);
+      color: var(--text-primary);
+      border-bottom: 1px solid var(--border-hairline);
     }
 
     .topbar-inner {
-      max-width: 1180px;
+      max-width: 1200px;
       margin: 0 auto;
       padding: 16px 20px;
       display: flex;
@@ -66,12 +70,13 @@
       margin: 0;
       font-size: 1.125rem;
       font-weight: 700;
+      color: #ffffff;
       white-space: nowrap;
     }
 
     .topbar-meta {
       font-size: 0.85rem;
-      color: #cbd5e1;
+      color: var(--text-muted);
       display: flex;
       align-items: center;
       gap: 10px;
@@ -89,33 +94,33 @@
     }
 
     .container {
-      max-width: 1180px;
+      max-width: 1200px;
       margin: 0 auto;
       padding: 24px 20px 44px;
     }
 
     .intro-row {
-      margin-bottom: 20px;
+      margin-bottom: 22px;
     }
 
     .intro-row h1 {
       margin: 0 0 6px;
       font-size: clamp(1.35rem, 2.5vw, 1.75rem);
       font-weight: 700;
-      color: var(--text-primary);
+      color: #ffffff;
       text-wrap: balance;
     }
 
     .intro-row p {
       margin: 0;
-      color: var(--text-secondary);
+      color: var(--text-muted);
       font-size: 0.95rem;
     }
 
     .workspace-grid {
       display: grid;
       grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-      gap: 24px;
+      gap: 22px;
       align-items: start;
     }
 
@@ -130,13 +135,14 @@
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-lg);
       padding: 24px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
     }
 
     .panel-title {
       margin: 0 0 4px;
-      font-size: 1.05rem;
+      font-size: 1.06rem;
       font-weight: 700;
-      color: var(--text-primary);
+      color: #ffffff;
     }
 
     .panel-subtitle {
@@ -161,7 +167,7 @@
       display: block;
       font-size: 0.9rem;
       font-weight: 600;
-      color: var(--text-primary);
+      color: var(--text-secondary);
     }
 
     .field-hint {
@@ -187,11 +193,15 @@
       padding: 10px 14px;
       border: 1px solid var(--border-strong);
       border-radius: var(--radius-sm);
-      background: var(--bg-subtle);
+      background: var(--bg-input);
       color: var(--text-primary);
       font-family: var(--font-sans);
       font-size: 0.95rem;
-      transition: border-color 150ms ease, background-color 150ms ease;
+      transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+    }
+
+    input::placeholder {
+      color: #64748b;
     }
 
     input.mono-input {
@@ -201,10 +211,10 @@
     }
 
     input:focus {
-      outline: 2px solid rgba(29, 78, 216, 0.25);
-      outline-offset: 0;
-      border-color: var(--accent-primary);
-      background: #ffffff;
+      outline: none;
+      border-color: var(--accent-text);
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+      background: #0a1222;
     }
 
     .segmented {
@@ -212,7 +222,7 @@
       grid-template-columns: 1fr 1fr;
       gap: 6px;
       padding: 4px;
-      background: var(--bg-canvas);
+      background: var(--bg-input);
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-md);
     }
@@ -222,7 +232,7 @@
       border: 1px solid transparent;
       border-radius: var(--radius-sm);
       background: transparent;
-      color: var(--text-secondary);
+      color: var(--text-muted);
       font-family: var(--font-sans);
       font-size: 0.9rem;
       font-weight: 600;
@@ -232,9 +242,9 @@
     }
 
     .seg-btn[aria-pressed="true"] {
-      background: var(--bg-surface);
-      color: var(--accent-primary);
-      border-color: var(--border-hairline);
+      background: var(--bg-surface-elevated);
+      color: #ffffff;
+      border-color: var(--accent-primary);
     }
 
     .quick-dates {
@@ -279,40 +289,42 @@
     }
 
     .btn-secondary {
-      background: var(--bg-surface);
+      background: var(--bg-surface-elevated);
       color: var(--text-primary);
       border-color: var(--border-strong);
     }
 
     .btn-secondary:hover {
-      background: var(--bg-subtle);
+      background: #1e2f4f;
+      border-color: #47628f;
     }
 
     .btn-subtle {
       min-height: 36px;
       padding: 6px 12px;
       font-size: 0.82rem;
-      background: var(--bg-subtle);
+      background: var(--bg-surface-elevated);
       color: var(--text-secondary);
-      border-color: var(--border-hairline);
+      border-color: var(--border-strong);
     }
 
     .btn-subtle:hover {
-      border-color: var(--border-strong);
-      color: var(--text-primary);
+      background: #213457;
+      color: #ffffff;
     }
 
     .btn-copy-sm {
       min-height: 34px;
       padding: 5px 11px;
       font-size: 0.8rem;
-      background: var(--accent-soft);
-      color: var(--accent-primary);
-      border-color: #bfdbfe;
+      background: var(--accent-glow);
+      color: var(--accent-text);
+      border-color: rgba(59, 130, 246, 0.45);
     }
 
     .btn-copy-sm:hover {
-      background: #dbeafe;
+      background: rgba(37, 99, 235, 0.28);
+      color: #ffffff;
     }
 
     .btn-wa-sm {
@@ -320,12 +332,13 @@
       padding: 5px 10px;
       font-size: 0.8rem;
       background: var(--semantic-green-soft);
-      color: var(--semantic-green);
-      border-color: #bbf7d0;
+      color: var(--semantic-green-text);
+      border-color: rgba(74, 222, 128, 0.35);
     }
 
     .btn-wa-sm:hover {
-      background: #dcfce7;
+      background: rgba(22, 163, 74, 0.28);
+      color: #ffffff;
     }
 
     .btn-danger-sm {
@@ -333,12 +346,13 @@
       padding: 5px 10px;
       font-size: 0.8rem;
       background: var(--semantic-red-soft);
-      color: var(--semantic-red);
-      border-color: #fecaca;
+      color: var(--semantic-red-text);
+      border-color: rgba(248, 113, 113, 0.35);
     }
 
     .btn-danger-sm:hover {
-      background: #fee2e2;
+      background: rgba(220, 38, 38, 0.28);
+      color: #ffffff;
     }
 
     .btn-whatsapp {
@@ -352,17 +366,18 @@
     }
 
     .btn-gmail {
-      background: #0f172a;
+      background: #1e293b;
       color: #ffffff;
+      border-color: #334155;
       flex: 1;
     }
 
     .btn-gmail:hover {
-      background: #1e293b;
+      background: #334155;
     }
 
     .btn:disabled {
-      opacity: 0.5;
+      opacity: 0.45;
       cursor: not-allowed;
       transform: none;
     }
@@ -370,7 +385,7 @@
     .link-btn {
       background: none;
       border: none;
-      color: var(--accent-primary);
+      color: var(--accent-text);
       font-family: var(--font-sans);
       font-size: 0.82rem;
       font-weight: 600;
@@ -397,27 +412,27 @@
 
     .alert-error {
       background: var(--semantic-red-soft);
-      color: var(--semantic-red);
-      border: 1px solid #fecaca;
+      color: var(--semantic-red-text);
+      border: 1px solid rgba(248, 113, 113, 0.4);
     }
 
     .alert-success {
       background: var(--semantic-green-soft);
-      color: var(--semantic-green);
-      border: 1px solid #bbf7d0;
+      color: var(--semantic-green-text);
+      border: 1px solid rgba(74, 222, 128, 0.38);
     }
 
     .code-display {
       padding: 18px 16px;
       border-radius: var(--radius-md);
-      background: var(--accent-soft);
-      border: 1px solid #bfdbfe;
+      background: var(--accent-glow);
+      border: 1px solid rgba(96, 165, 250, 0.45);
       text-align: center;
       margin-bottom: 16px;
     }
 
     .code-display.empty {
-      background: var(--bg-subtle);
+      background: var(--bg-input);
       border-color: var(--border-hairline);
     }
 
@@ -426,7 +441,7 @@
       font-size: clamp(1.05rem, 2.2vw, 1.32rem);
       font-weight: 700;
       letter-spacing: 0.06em;
-      color: var(--accent-primary);
+      color: #93c5fd;
       word-break: break-all;
     }
 
@@ -491,11 +506,11 @@
 
     .optional-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 12px;
     }
 
-    @media (max-width: 560px) {
+    @media (max-width: 720px) {
       .optional-grid {
         grid-template-columns: 1fr;
       }
@@ -545,6 +560,7 @@
       overflow-x: auto;
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-md);
+      background: var(--bg-input);
     }
 
     table {
@@ -566,25 +582,31 @@
     }
 
     tbody tr:hover {
-      background: var(--bg-subtle);
+      background: rgba(30, 41, 59, 0.55);
     }
 
     th {
       color: var(--text-muted);
       font-weight: 700;
-      background: var(--bg-subtle);
+      background: var(--bg-surface-elevated);
     }
 
     .customer-cell {
-      max-width: 210px;
+      max-width: 220px;
       white-space: normal;
       word-break: break-word;
       font-weight: 600;
+      color: #ffffff;
+    }
+
+    .code-cell {
+      color: #93c5fd;
+      font-weight: 700;
     }
 
     .type-tag {
       display: inline-block;
-      padding: 2px 8px;
+      padding: 2px 9px;
       border-radius: 6px;
       font-size: 0.78rem;
       font-weight: 700;
@@ -592,20 +614,20 @@
 
     .type-lifetime {
       background: var(--semantic-green-soft);
-      color: var(--semantic-green);
-      border: 1px solid #bbf7d0;
+      color: var(--semantic-green-text);
+      border: 1px solid rgba(74, 222, 128, 0.35);
     }
 
     .type-expiring {
-      background: var(--accent-soft);
-      color: var(--accent-primary);
-      border: 1px solid #bfdbfe;
+      background: var(--accent-glow);
+      color: var(--accent-text);
+      border: 1px solid rgba(96, 165, 250, 0.4);
     }
 
     .type-expired {
       background: var(--semantic-red-soft);
-      color: var(--semantic-red);
-      border: 1px solid #fecaca;
+      color: var(--semantic-red-text);
+      border: 1px solid rgba(248, 113, 113, 0.4);
     }
 
     .row-actions {
@@ -631,7 +653,7 @@
       gap: 8px;
       margin-top: 8px;
       font-size: 0.84rem;
-      color: var(--text-secondary);
+      color: var(--text-muted);
       cursor: pointer;
     }
 
@@ -665,7 +687,7 @@
   <main class="container">
     <section class="intro-row">
       <h1>توليد كود التفعيل وإدارة سجل الزبائن</h1>
-      <p>أدخل معرّف جهاز المشتري واختر نوع الترخيص لتوليد كود موقّع تشفيرياً ومطابق تماماً لتطبيق «الكامل-طباعة الكروت» مع حفظه تلقائياً في سجل الأجهزة والزبائن.</p>
+      <p>أدخل معرّف جهاز المشتري واختر نوع الترخيص لتوليد كود موقّع تشفيرياً ومطابق تماماً لتطبيق «الكامل-طباعة الكروت» مع حفظ العملية تلقائياً في سجل الأجهزة والزبائن.</p>
     </section>
 
     <div class="workspace-grid">
@@ -747,25 +769,24 @@
 
         <!-- بيانات الزبون الاختيارية للحفظ والإرسال المباشر -->
         <div class="divider"></div>
-        <p class="optional-section-title">بيانات الزبون (اختيارية — تُحفظ في سجل الأجهزة)</p>
-
-        <div class="field-group" style="margin-bottom: 12px;">
-          <label for="buyerNameInput">اسم الزبون / الملاحظة (اختياري)</label>
-          <input
-            type="text"
-            id="buyerNameInput"
-            placeholder="مثال: شبكة الأمل — أبو محمد (جهاز المحل)"
-            autocomplete="off"
-          />
-        </div>
+        <p class="optional-section-title">بيانات الزبون (تُحفظ تلقائياً في السجل عند التوليد)</p>
 
         <div class="optional-grid">
           <div class="field-group" style="margin-bottom: 0;">
-            <label for="buyerPhoneInput">رقم واتساب المشتري (اختياري)</label>
+            <label for="buyerNameInput">اسم الزبون / الملاحظة</label>
+            <input
+              type="text"
+              id="buyerNameInput"
+              placeholder="مثال: شبكة الأمل — أبو محمد"
+              autocomplete="off"
+            />
+          </div>
+          <div class="field-group" style="margin-bottom: 0;">
+            <label for="buyerPhoneInput">رقم واتساب المشتري</label>
             <input type="tel" id="buyerPhoneInput" class="ltr" placeholder="9677XXXXXXXX" autocomplete="off" />
           </div>
           <div class="field-group" style="margin-bottom: 0;">
-            <label for="buyerEmailInput">بريد المشتري Gmail (اختياري)</label>
+            <label for="buyerEmailInput">بريد المشتري Gmail</label>
             <input type="email" id="buyerEmailInput" class="ltr" placeholder="buyer@gmail.com" autocomplete="off" />
           </div>
         </div>
@@ -792,6 +813,10 @@
           <li>
             <span class="meta-label">اسم الزبون / الملاحظة</span>
             <span class="meta-value" id="summaryCustomer">—</span>
+          </li>
+          <li>
+            <span class="meta-label">رقم الجوال / الواتساب</span>
+            <span class="meta-value mono ltr" id="summaryPhone">—</span>
           </li>
           <li>
             <span class="meta-label">معرّف الجهاز</span>
@@ -832,17 +857,17 @@
       </section>
     </div>
 
-    <!-- سجل الأجهزة والزبائن المفعّلة (محفوظ محلياً في localStorage) -->
+    <!-- سجل الزبائن والأجهزة المفعّلة (محفوظ محلياً في localStorage) -->
     <section class="panel registry-section" id="registrySection" aria-labelledby="registry-heading">
       <div class="registry-header">
         <div>
-          <h2 id="registry-heading" class="panel-title">سجل الأجهزة والزبائن المفعّلة</h2>
-          <p class="panel-subtitle" style="margin-bottom: 0;">محفوظ تلقائياً في المتصفح (localStorage) للبحث وإعادة إرسال الكود فوراً لأي زبون حذف التطبيق.</p>
+          <h2 id="registry-heading" class="panel-title">سجل الزبائن والأجهزة المفعّلة</h2>
+          <p class="panel-subtitle" style="margin-bottom: 0;">محفوظ تلقائياً في التخزين المحلي للمتصفح (localStorage) للبحث وإعادة إرسال الكود فوراً لأي زبون.</p>
         </div>
 
         <div class="registry-tools">
-          <button type="button" class="btn btn-subtle" id="exportJsonBtn">تصدير JSON</button>
-          <button type="button" class="btn btn-subtle" id="importJsonBtn">استيراد JSON</button>
+          <button type="button" class="btn btn-subtle" id="exportJsonBtn">تصدير السجل (JSON)</button>
+          <button type="button" class="btn btn-subtle" id="importJsonBtn">استيراد سجل (JSON)</button>
           <input type="file" id="importJsonFileInput" accept="application/json,.json" class="hidden" />
           <button type="button" class="btn btn-danger-sm" id="clearRegistryBtn">مسح السجل</button>
         </div>
@@ -855,7 +880,7 @@
           <input
             type="search"
             id="registrySearchInput"
-            placeholder="ابحث باسم الزبون أو رقم الهاتف أو معرّف الجهاز (Device ID) أو كود التفعيل..."
+            placeholder="بحث فوري بالاسم أو رقم الجوال أو Device ID أو كود التفعيل..."
             autocomplete="off"
           />
         </div>
@@ -868,12 +893,12 @@
           <thead>
             <tr>
               <th>اسم الزبون / الملاحظة</th>
-              <th>رقم الهاتف</th>
+              <th>رقم الجوال</th>
               <th>معرّف الجهاز</th>
-              <th>النوع</th>
+              <th>كود التفعيل</th>
+              <th>نوع الترخيص</th>
               <th>تاريخ الإصدار</th>
               <th>تاريخ الانتهاء</th>
-              <th>كود التفعيل</th>
               <th>إجراء</th>
             </tr>
           </thead>
@@ -1199,7 +1224,7 @@
       }
 
       // =========================================================================
-      // 3. إدارة التخزين المحلي (localStorage) لسجل الأجهزة والزبائن المفعّلة
+      // 3. إدارة التخزين المحلي (localStorage) لسجل الزبائن والأجهزة المفعّلة
       // =========================================================================
 
       var STORAGE_SECRET_KEY = "alkamel_vendor_secret_salt_v1";
@@ -1231,6 +1256,7 @@
       var elCodeBox = document.getElementById("codeDisplayBox");
       var elCodeText = document.getElementById("generatedCodeText");
       var elSumCustomer = document.getElementById("summaryCustomer");
+      var elSumPhone = document.getElementById("summaryPhone");
       var elSumDevice = document.getElementById("summaryDeviceId");
       var elSumType = document.getElementById("summaryLicenseType");
       var elSumIssuedAt = document.getElementById("summaryIssuedAt");
@@ -1482,12 +1508,13 @@
         elCodeBox.classList.remove("empty");
         elCodeText.textContent = res.activationCode;
         elSumCustomer.textContent = res.customerName || "—";
+        elSumPhone.textContent = res.phone || "—";
         elSumDevice.textContent = res.deviceId;
         elSumType.textContent = res.licenseType === "LIFETIME" ? "مدى الحياة (LIFETIME)" : "بمدة محددة (EXPIRING)";
         elSumIssuedAt.textContent = res.issuedAt;
         elSumExpiry.textContent = res.licenseType === "LIFETIME" ? "دائم بدون انتهاء" : res.expiryDate;
         elSumVerify.textContent = res.verified ? "مطابق 100% لخوارزمية التطبيق" : "فشل التحقق";
-        elSumVerify.style.color = res.verified ? "var(--semantic-green)" : "var(--semantic-red)";
+        elSumVerify.style.color = res.verified ? "var(--semantic-green-text)" : "var(--semantic-red-text)";
 
         elCopyBtn.disabled = false;
         elWhatsappBtn.disabled = false;
@@ -1556,7 +1583,7 @@
           emptyTd.colSpan = 8;
           emptyTd.className = "empty-registry";
           emptyTd.textContent = customerRegistry.length === 0
-            ? "لا توجد أجهزة مسجلة بعد. سيُحفظ كل زبون تلقائياً عند الضغط على «توليد كود التفعيل»، أو يمكنك استيراد نسخة احتياطية JSON."
+            ? "لا توجد أجهزة مسجلة بعد. سيُحفظ كل زبون تلقائياً عند الضغط على «توليد كود التفعيل»، أو يمكنك استيراد سجل JSON."
             : "لا توجد نتائج مطابقة للبحث الحالي.";
           emptyTr.appendChild(emptyTd);
           elRegistryBody.appendChild(emptyTr);
@@ -1577,6 +1604,10 @@
           var tdDev = document.createElement("td");
           tdDev.className = "mono ltr";
           tdDev.textContent = item.deviceId;
+
+          var tdCode = document.createElement("td");
+          tdCode.className = "mono ltr code-cell";
+          tdCode.textContent = item.activationCode;
 
           var tdType = document.createElement("td");
           var badge = document.createElement("span");
@@ -1599,11 +1630,6 @@
           var tdExp = document.createElement("td");
           tdExp.className = "mono ltr";
           tdExp.textContent = item.licenseType === "LIFETIME" ? "دائم" : (item.expiryDate || "—");
-
-          var tdCode = document.createElement("td");
-          tdCode.className = "mono ltr";
-          tdCode.style.fontWeight = "700";
-          tdCode.textContent = item.activationCode;
 
           var tdAction = document.createElement("td");
           var actionWrap = document.createElement("div");
@@ -1638,7 +1664,7 @@
             });
             saveRegistryToStorage();
             renderRegistry();
-            showRegistryAlert("تم حذف السجل من القائمة المحلية.", false);
+            showRegistryAlert("تم حذف السجل المحدد من التخزين المحلي.", false);
           });
 
           actionWrap.appendChild(copyBtn);
@@ -1649,10 +1675,10 @@
           tr.appendChild(tdName);
           tr.appendChild(tdPhone);
           tr.appendChild(tdDev);
+          tr.appendChild(tdCode);
           tr.appendChild(tdType);
           tr.appendChild(tdIssued);
           tr.appendChild(tdExp);
-          tr.appendChild(tdCode);
           tr.appendChild(tdAction);
           elRegistryBody.appendChild(tr);
         });
@@ -1875,7 +1901,7 @@
             verified: verified
           });
           renderRegistry();
-          showStatus("تم توليد كود التفعيل وحفظه تلقائياً في سجل الأجهزة والزبائن.");
+          showStatus("تم توليد كود التفعيل وحفظه تلقائياً في سجل الزبائن والأجهزة.");
         } catch (err) {
           showError(err && err.message ? err.message : "تعذر توليد كود التفعيل.");
         }
