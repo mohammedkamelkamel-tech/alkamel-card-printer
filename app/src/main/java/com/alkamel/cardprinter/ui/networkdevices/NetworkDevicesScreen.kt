@@ -1449,6 +1449,7 @@ private fun NetworkDeviceEditorDialog(
     var gpsStatusMessage by remember { mutableStateOf<String?>(null) }
     var gpsStatusIsError by remember { mutableStateOf(false) }
     var showOpenGpsSettingsAction by remember { mutableStateOf(false) }
+    var showMapPickerDialog by remember { mutableStateOf(false) }
 
     val editorContext = LocalContext.current
     val editorScope = rememberCoroutineScope()
@@ -2006,7 +2007,7 @@ private fun NetworkDeviceEditorDialog(
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
                                             Text(
-                                                text = "اضغط «تحديد موقع GPS» لالتقاط موقعك الحالي، أو أدخل الإحداثيات يدوياً",
+                                                text = "اختر موقع الجهاز بدقة من الخريطة، أو التقط GPS، أو أدخل الإحداثيات يدوياً",
                                                 fontSize = 11.sp,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -2066,6 +2067,33 @@ private fun NetworkDeviceEditorDialog(
                                         shape = RoundedCornerShape(12.dp)
                                     )
                                 }
+                            }
+
+                            Button(
+                                onClick = {
+                                    localError = null
+                                    showMapPickerDialog = true
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SkyFabBlue,
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Map,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "فتح الخريطة لتحديد الموقع",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1
+                                )
                             }
 
                             Row(
@@ -2457,6 +2485,26 @@ private fun NetworkDeviceEditorDialog(
                 }
             }
         }
+    }
+
+    if (showMapPickerDialog) {
+        val currentValid = parsedCoordinates as? CoordinateParseResult.Valid
+        InteractiveMapPickerDialog(
+            initialLatitude = currentValid?.latitude ?: existingDevice?.latitude,
+            initialLongitude = currentValid?.longitude ?: existingDevice?.longitude,
+            deviceTitle = name.trim().ifBlank { ipAddress.trim() },
+            onDismiss = { showMapPickerDialog = false },
+            onConfirmLocation = { lat, lng ->
+                latitudeText = DeviceGpsHelper.formatCoordinate(lat)
+                longitudeText = DeviceGpsHelper.formatCoordinate(lng)
+                gpsStatusIsError = false
+                showOpenGpsSettingsAction = false
+                localError = null
+                gpsStatusMessage =
+                    "تم تحديد الموقع من الخريطة بنجاح (${DeviceGpsHelper.formatCoordinateSummary(lat, lng)})"
+                showMapPickerDialog = false
+            }
+        )
     }
 }
 

@@ -15,7 +15,8 @@ import java.util.TimeZone
 class LicenseManager internal constructor(
     private val deviceIdProvider: () -> String,
     private val storage: LicenseStore,
-    vendorSecret: String? = null
+    vendorSecret: String? = null,
+    private val onDeviceIdVerified: (String) -> Unit = {}
 ) {
 
     private val resolvedVendorSecret: String = vendorSecret ?: LicenseCryptoConfig.defaultVendorSecret()
@@ -26,7 +27,10 @@ class LicenseManager internal constructor(
     ) : this(
         deviceIdProvider = { DeviceIdGenerator.getDeviceId(context.applicationContext) },
         storage = EncryptedLicenseStorage(context.applicationContext),
-        vendorSecret = vendorSecret
+        vendorSecret = vendorSecret,
+        onDeviceIdVerified = { verifiedId ->
+            DeviceIdGenerator.ensureDeviceIdPersisted(context.applicationContext, verifiedId)
+        }
     )
 
     /**
@@ -68,6 +72,7 @@ class LicenseManager internal constructor(
                     message = LicenseMessages.STORAGE_TAMPERED_OR_MOVED
                 )
             }
+            onDeviceIdVerified(currentDeviceId)
         }
         return result
     }
@@ -155,6 +160,7 @@ class LicenseManager internal constructor(
                     storedRecord
                 }
 
+                onDeviceIdVerified(currentDeviceId)
                 LocalLicenseStatus.Active(
                     record = updatedRecord,
                     daysRemaining = verification.daysRemaining

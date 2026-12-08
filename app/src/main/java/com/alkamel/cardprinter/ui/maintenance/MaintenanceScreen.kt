@@ -23,12 +23,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Router
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -60,7 +58,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -485,10 +482,11 @@ private fun RunMaintenanceNowTabContent(
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
-                        text = "تنبيه: ستتوقف خدمة الإنترنت عن المتصلين مؤقتاً أثناء الصيانة وإعادة التشغيل.",
+                        text = "تنبيه؛ ستتوقف خدمة الإنترنت عن المتصلين مؤقتاً أثناء الصيانة وإعادة التشغيل. وسوف تعمل الشبكة مجاناً لحين الانتهاء.. لا تقم بإعادة التشغيل من تلقاء نفسك",
                         color = MaintenanceDangerRed,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 19.sp
                     )
                 }
             }
@@ -630,20 +628,6 @@ private fun InstallCommandsTabContent(
             }
         }
     }
-
-    ScriptPreviewCard(
-        icon = Icons.Rounded.Schedule,
-        sectionTitle = "أ) أمر المجدول (System → Scheduler)",
-        metaLine = "Name: ${MikrotikMaintenanceManager.SCHEDULER_NAME}  •  Start Time: ${MikrotikMaintenanceManager.SCHEDULER_START_TIME}",
-        codeText = MikrotikMaintenanceManager.SCHEDULER_ON_EVENT
-    )
-
-    ScriptPreviewCard(
-        icon = Icons.Rounded.Code,
-        sectionTitle = "ب) سكربت الصيانة (System → Scripts)",
-        metaLine = "Name: ${MikrotikMaintenanceManager.SCRIPT_NAME}",
-        codeText = MikrotikMaintenanceManager.SCRIPT_SOURCE
-    )
 }
 
 @Composable
@@ -697,71 +681,6 @@ private fun CommandPresenceBadge(
                 fontWeight = FontWeight.Bold,
                 color = badgeColor
             )
-        }
-    }
-}
-
-@Composable
-private fun ScriptPreviewCard(
-    icon: ImageVector,
-    sectionTitle: String,
-    metaLine: String,
-    codeText: String
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = SkyFabBlue,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = sectionTitle,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-            }
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                Text(
-                    text = metaLine,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SkyFabBlue
-                )
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xFF0E1729),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
-                ) {
-                    Text(
-                        text = codeText,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(10.dp),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                        color = Color(0xFFE2E8F0)
-                    )
-                }
-            }
         }
     }
 }

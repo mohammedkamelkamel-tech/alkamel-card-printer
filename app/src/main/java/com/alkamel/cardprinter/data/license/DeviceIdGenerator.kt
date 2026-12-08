@@ -197,10 +197,15 @@ object DeviceIdGenerator {
             prefsFileName = SharedPreferencesDeviceIdStore.LICENSE_VAULT_PREFS_NAME,
             prefKey = SharedPreferencesDeviceIdStore.KEY_VAULT_MIRROR_DEVICE_ID
         )
-        val backupFile = FileBackupDeviceIdStore(
+        val noBackupFile = FileBackupDeviceIdStore(
             File(appContext.noBackupFilesDir, BACKUP_FILE_NAME)
         )
-        return CompositeDeviceIdStore(listOf(primaryPrefs, vaultMirrorPrefs, backupFile))
+        val filesDirBackupFile = FileBackupDeviceIdStore(
+            File(appContext.filesDir, BACKUP_FILE_NAME)
+        )
+        return CompositeDeviceIdStore(
+            listOf(primaryPrefs, vaultMirrorPrefs, noBackupFile, filesDirBackupFile)
+        )
     }
 
     /**
@@ -227,7 +232,10 @@ object DeviceIdGenerator {
         }
 
         val rawAndroidId = runCatching { rawAndroidIdProvider() }.getOrNull().orEmpty().trim()
-        val stableSource = if (rawAndroidId.isNotEmpty()) {
+        val stableSource = if (
+            rawAndroidId.isNotEmpty() &&
+            !rawAndroidId.equals("null", ignoreCase = true)
+        ) {
             rawAndroidId
         } else {
             buildFallbackHardwareFingerprint()

@@ -8,7 +8,9 @@ import com.alkamel.cardprinter.data.local.model.DeviceConnectionStatus
 import com.alkamel.cardprinter.data.local.model.NetworkDeviceType
 import com.alkamel.cardprinter.data.network.CoordinateParseResult
 import com.alkamel.cardprinter.data.network.DeviceGpsHelper
+import com.alkamel.cardprinter.data.network.DeviceMapPickerHtmlBuilder
 import com.alkamel.cardprinter.data.network.IpRangeParseResult
+import com.alkamel.cardprinter.data.network.MapLayerStyle
 import com.alkamel.cardprinter.data.network.NetworkDeviceBackupCodec
 import com.alkamel.cardprinter.data.network.NetworkDeviceCredentialCipher
 import com.alkamel.cardprinter.data.network.NetworkDevicePingEngine
@@ -354,5 +356,52 @@ class NetworkDeviceMonitorTest {
         assertEquals(8291, second.port)
         assertNull(second.latitude)
         assertNull(second.longitude)
+    }
+
+    @Test
+    fun mapPickerHtmlBuilder_centersOnExistingCoordinates_sanitizesBounds_andUsesHttpsOsmAndSatelliteTiles() {
+        // 1. Existing saved coordinates -> centers directly on them with high zoom
+        val presetViewport = DeviceMapPickerHtmlBuilder.resolveInitialViewport(15.3547894, 44.2066128)
+        assertTrue(presetViewport.hasPresetLocation)
+        assertEquals(15.354789, presetViewport.latitude, 0.000001)
+        assertEquals(44.206613, presetViewport.longitude, 0.000001)
+        assertEquals(DeviceMapPickerHtmlBuilder.DEFAULT_ZOOM_PRESET, presetViewport.zoom)
+
+        // 2. Empty or invalid coordinates -> falls back cleanly to default viewport
+        val defaultViewport = DeviceMapPickerHtmlBuilder.resolveInitialViewport(null, null)
+        assertFalse(defaultViewport.hasPresetLocation)
+        assertEquals(DeviceMapPickerHtmlBuilder.DEFAULT_LATITUDE, defaultViewport.latitude, 0.000001)
+        assertEquals(DeviceMapPickerHtmlBuilder.DEFAULT_LONGITUDE, defaultViewport.longitude, 0.000001)
+        assertEquals(DeviceMapPickerHtmlBuilder.DEFAULT_ZOOM_UNSET, defaultViewport.zoom)
+
+        val invalidViewport = DeviceMapPickerHtmlBuilder.resolveInitialViewport(120.0, Double.NaN)
+        assertFalse(invalidViewport.hasPresetLocation)
+
+        // 3. Coordinate sanitization rejects invalid values and rounds valid ones to 6 decimals
+        assertNull(DeviceMapPickerHtmlBuilder.sanitizePickedCoordinates(91.0, 44.0))
+        assertNull(DeviceMapPickerHtmlBuilder.sanitizePickedCoordinates(15.0, -181.0))
+        assertNull(DeviceMapPickerHtmlBuilder.sanitizePickedCoordinates(Double.NaN, 44.0))
+        val sanitized = DeviceMapPickerHtmlBuilder.sanitizePickedCoordinates(15.3694456, 44.1910064)
+        assertEquals(15.369446, sanitized!!.first, 0.000001)
+        assertEquals(44.191006, sanitized.second, 0.000001)
+
+        // 4. Generated Leaflet HTML uses strictly HTTPS URLs (OSM + Esri Satellite + Leaflet CDN fallback)
+        val html = DeviceMapPickerHtmlBuilder.buildLeafletMapHtml(
+            initialLatitude = presetViewport.latitude,
+            initialLongitude = presetViewport.longitude,
+            initialZoom = presetViewport.zoom,
+            initialLayer = MapLayerStyle.SATELLITE
+        )
+        assertFalse("Map HTML must not contain cleartext http:// URLs", html.contains("http://"))
+        assertTrue(html.contains("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"))
+        assertTrue(html.contains("https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"))
+        assertTrue(html.contains("https://tile.openstreetmap.org/{z}/{x}/{y}.png"))
+        assertTrue(html.contains("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"))
+        assertTrue(html.contains("AndroidMapBridge"))
+        assertTrue(html.contains("onMapCenterChanged"))
+        assertTrue(html.contains("window.moveToLocation"))
+        assertTrue(html.contains("window.setMapLayer"))
+        assertTrue(html.contains("center: [15.354789, 44.206613]"))
+        assertTrue(html.contains("zoom: 17"))
     }
 }

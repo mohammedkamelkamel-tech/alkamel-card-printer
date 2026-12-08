@@ -228,6 +228,125 @@ class LicenseActivationEngineTest {
     }
 
     @Test
+    fun deviceIdGenerator_nullOrBlankAndroidIdFallback_isDeterministicAndZeroRandomness() {
+        val storeA = object : DeviceIdStore {
+            var value: String? = null
+            override fun readSavedDeviceId(): String? = value
+            override fun saveDeviceId(deviceId: String): Boolean {
+                value = deviceId
+                return true
+            }
+        }
+        val storeB = object : DeviceIdStore {
+            var value: String? = null
+            override fun readSavedDeviceId(): String? = value
+            override fun saveDeviceId(deviceId: String): Boolean {
+                value = deviceId
+                return true
+            }
+        }
+
+        val idFromBlank = DeviceIdGenerator.resolveOrPersistDeviceId(
+            store = storeA,
+            rawAndroidIdProvider = { "   " },
+            packageName = DeviceIdGenerator.APP_PACKAGE_ID
+        )
+        val idFromLiteralNull = DeviceIdGenerator.resolveOrPersistDeviceId(
+            store = storeB,
+            rawAndroidIdProvider = { "null" },
+            packageName = DeviceIdGenerator.APP_PACKAGE_ID
+        )
+
+        assertTrue(DeviceIdGenerator.isValidDeviceIdFormat(idFromBlank))
+        assertEquals(idFromBlank, idFromLiteralNull)
+        assertEquals(idFromBlank, storeA.value)
+        assertEquals(idFromLiteralNull, storeB.value)
+    }
+
+    @Test
+    fun compositeDeviceIdStore_recoversFromFourthBackupFile_andInvokesLicenseVerificationCallback() {
+        val noBackupFile = File.createTempFile("alkamel-nobackup-", ".dat")
+        val filesDirFile = File.createTempFile("alkamel-filesdir-", ".dat")
+        noBackupFile.delete()
+        filesDirFile.delete()
+
+        try {
+            var primarySaved: String? = null
+            var vaultMirrorSaved: String? = null
+            val primaryStore = object : DeviceIdStore {
+                override fun readSavedDeviceId(): String? = primarySaved
+                override fun saveDeviceId(deviceId: String): Boolean {
+                    primarySaved = deviceId
+                    return true
+                }
+            }
+            val vaultMirrorStore = object : DeviceIdStore {
+                override fun readSavedDeviceId(): String? = vaultMirrorSaved
+                override fun saveDeviceId(deviceId: String): Boolean {
+                    vaultMirrorSaved = deviceId
+                    return true
+                }
+            }
+            val noBackupStore = FileBackupDeviceIdStore(noBackupFile)
+            val filesDirStore = FileBackupDeviceIdStore(filesDirFile)
+            val composite = CompositeDeviceIdStore(
+                listOf(primaryStore, vaultMirrorStore, noBackupStore, filesDirStore)
+            )
+
+            val initialId = DeviceIdGenerator.resolveOrPersistDeviceId(
+                store = composite,
+                rawAndroidIdProvider = { "stable-device-android-id-777" },
+                packageName = DeviceIdGenerator.APP_PACKAGE_ID
+            )
+            assertTrue(DeviceIdGenerator.isValidDeviceIdFormat(initialId))
+            assertEquals(initialId, filesDirStore.readSavedDeviceId())
+
+            // محاكاة فقدان أول 3 طبقات وبقاء النسخة الرابعة فقط
+            primarySaved = null
+            vaultMirrorSaved = null
+            noBackupFile.delete()
+
+            var providerInvoked = false
+            val recoveredId = DeviceIdGenerator.resolveOrPersistDeviceId(
+                store = composite,
+                rawAndroidIdProvider = {
+                    providerInvoked = true
+                    "changed-android-id-after-upgrade"
+                },
+                packageName = DeviceIdGenerator.APP_PACKAGE_ID
+            )
+            assertFalse(providerInvoked)
+            assertEquals(initialId, recoveredId)
+            assertEquals(initialId, primarySaved)
+            assertEquals(initialId, vaultMirrorSaved)
+            assertEquals(initialId, noBackupStore.readSavedDeviceId())
+
+            // التحقق من استدعاء ردّ التثبيت عند نجاح التفعيل والفحص
+            val encryptedStore = InMemoryEncryptedLicenseStore()
+            val persistedCallbacks = mutableListOf<String>()
+            val manager = LicenseManager(
+                deviceIdProvider = { recoveredId },
+                storage = encryptedStore,
+                onDeviceIdVerified = { persistedCallbacks.add(it) }
+            )
+            val lifetimeCode = LicenseActivationVerifier.generateActivationCode(
+                deviceId = recoveredId,
+                licenseType = LicenseType.LIFETIME
+            )
+            val activation = manager.activate(lifetimeCode, utcMillis(2026, 12, 8), utcZone)
+            assertTrue(activation is LicenseVerificationResult.Valid)
+            assertEquals(listOf(recoveredId), persistedCallbacks)
+
+            val status = manager.checkLicenseStatus(utcMillis(2026, 12, 9), utcZone)
+            assertTrue(status is LocalLicenseStatus.Active)
+            assertEquals(listOf(recoveredId, recoveredId), persistedCallbacks)
+        } finally {
+            noBackupFile.delete()
+            filesDirFile.delete()
+        }
+    }
+
+    @Test
     fun lifetimeCode_succeedsOnMatchingDevice_andFailsOnDifferentDevice() {
         val deviceA = DeviceIdGenerator.generateDeviceIdFromRaw("device-alpha-001")
         val deviceB = DeviceIdGenerator.generateDeviceIdFromRaw("device-beta-002")

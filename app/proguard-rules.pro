@@ -62,3 +62,9 @@
 -keep class androidx.biometric.** { *; }
 -dontwarn com.google.zxing.**
 -dontwarn coil.**
+
+# WebView JavaScript Interface (Interactive Map Picker)
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -43,6 +43,23 @@ jobs:
           gradle-version: '8.9'
           cache-read-only: false
 
+      - name: Compute Monotonic Version Code & Name
+        shell: bash
+        env:
+          MIN_VERSION_CODE: ${{ vars.MIN_VERSION_CODE }}
+        run: |
+          set -euo pipefail
+          BASE_CODE="${MIN_VERSION_CODE:-1000}"
+          if ! [[ "$BASE_CODE" =~ ^[0-9]+$ ]]; then
+            BASE_CODE=1000
+          fi
+          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
+          APP_VERSION_CODE=$((BASE_CODE + RUN_NUM))
+          APP_VERSION_NAME="1.0.${APP_VERSION_CODE}"
+          echo "APP_VERSION_CODE=${APP_VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_NAME=${APP_VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "Computed APK version metadata: versionCode=${APP_VERSION_CODE}, versionName=${APP_VERSION_NAME}"
+
       - name: Restore Persistent Signing Keystore Cache
         uses: actions/cache@v4
         with:
@@ -56,13 +73,45 @@ jobs:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          FALLBACK_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          FALLBACK_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          FALLBACK_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          FALLBACK_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$RELEASE_STORE_PASSWORD" ] && [ -n "$RELEASE_KEY_ALIAS" ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/alkamel-release.jks"
-            echo "RELEASE_STORE_FILE=$RUNNER_TEMP/alkamel-release.jks" >> "$GITHUB_ENV"
-            echo "RELEASE_STORE_PASSWORD=$RELEASE_STORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "RELEASE_KEY_ALIAS=$RELEASE_KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "RELEASE_KEY_PASSWORD=$RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
+          set -euo pipefail
+          EFFECTIVE_KEYSTORE_B64="${RELEASE_KEYSTORE_BASE64:-$FALLBACK_KEYSTORE_BASE64}"
+          EFFECTIVE_STORE_PASS="${RELEASE_STORE_PASSWORD:-$FALLBACK_STORE_PASSWORD}"
+          EFFECTIVE_KEY_ALIAS="${RELEASE_KEY_ALIAS:-$FALLBACK_KEY_ALIAS}"
+          EFFECTIVE_KEY_PASS="${RELEASE_KEY_PASSWORD:-${FALLBACK_KEY_PASSWORD:-$EFFECTIVE_STORE_PASS}}"
+
+          if [ -n "$EFFECTIVE_KEYSTORE_B64" ]; then
+            if [ -z "$EFFECTIVE_STORE_PASS" ] || [ -z "$EFFECTIVE_KEY_ALIAS" ]; then
+              echo "::error::RELEASE_KEYSTORE_BASE64 is configured, but RELEASE_STORE_PASSWORD or RELEASE_KEY_ALIAS is missing."
+              exit 1
+            fi
+
+            KEYSTORE_PATH="$RUNNER_TEMP/alkamel-release.jks"
+            printf '%s' "$EFFECTIVE_KEYSTORE_B64" | tr -d '\r\n\t ' | base64 --decode > "$KEYSTORE_PATH"
+            if [ ! -s "$KEYSTORE_PATH" ]; then
+              echo "::error::Decoded release keystore is empty. Check Base64 content of RELEASE_KEYSTORE_BASE64."
+              exit 1
+            fi
+
+            # Validate keystore password and key alias before running Gradle
+            keytool -list \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$EFFECTIVE_STORE_PASS" \
+              -alias "$EFFECTIVE_KEY_ALIAS" >/dev/null
+            keytool -list -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$EFFECTIVE_STORE_PASS" \
+              -alias "$EFFECTIVE_KEY_ALIAS" | grep -Ei 'Alias name:|SHA-?256:' || true
+
+            echo "RELEASE_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "RELEASE_STORE_PASSWORD=$EFFECTIVE_STORE_PASS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=$EFFECTIVE_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=$EFFECTIVE_KEY_PASS" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=release-secret-keystore" >> "$GITHUB_ENV"
             echo "Using persistent release signing keystore from GitHub Secrets."
           else
             mkdir -p "$HOME/.android"
@@ -76,10 +125,15 @@ jobs:
                 -keysize 2048 \
                 -validity 10000 \
                 -dname "CN=Alkamel Card Printer,O=Alkamel,C=YE"
-              echo "Initialized persistent debug keystore for consistent APK updates."
+              echo "::warning::RELEASE_KEYSTORE_BASE64 is not set in GitHub Secrets. Initialized cached debug.keystore fallback."
             else
-              echo "Restored cached persistent signing keystore."
+              echo "::warning::RELEASE_KEYSTORE_BASE64 is not set in GitHub Secrets. Restored cached debug.keystore fallback."
             fi
+            keytool -list -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey | grep -Ei 'Alias name:|SHA-?256:' || true
+            echo "SIGNING_MODE=cached-debug-keystore" >> "$GITHUB_ENV"
           fi
 
       - name: Run Unit, License & RouterOS Protocol Tests
@@ -103,11 +157,26 @@ jobs:
       - name: Prepare Release & Debug APKs
         shell: bash
         run: |
+          set -euo pipefail
           RELEASE_APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           DEBUG_APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
           cp "$RELEASE_APK" alkamel-card-printer-release.apk
           cp "$DEBUG_APK" alkamel-card-printer-debug.apk
           ls -lh alkamel-card-printer-release.apk alkamel-card-printer-debug.apk
+
+      - name: Verify APK Signing & Version Metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs alkamel-card-printer-release.apk
+          else
+            keytool -printcert -jarfile alkamel-card-printer-release.apk | grep -Ei 'Owner:|SHA-?256:' || true
+          fi
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/aapt2" ]; then
+            "$BUILD_TOOLS_DIR/aapt2" dump badging alkamel-card-printer-release.apk | head -n 3
+          fi
 
       - name: Publish APKs to GitHub Releases
         if: ${{ github.event_name != 'pull_request' }}
@@ -116,8 +185,8 @@ jobs:
         shell: bash
         run: |
           TAG="latest-apk"
-          TITLE="الكامل-طباعة الكروت - APK (Build #${GITHUB_RUN_NUMBER})"
-          NOTES="تم بناء النسخة النهائية المضغوطة والمحمية (R8 Release) ونسخة Debug لتطبيق الكامل-طباعة الكروت من الفرع ${GITHUB_REF_NAME} (Commit: ${GITHUB_SHA::7}). يُنصح بتثبيت ملف alkamel-card-printer-release.apk للنسخة النهائية المخصصة للبيع."
+          TITLE="الكامل-طباعة الكروت - APK v${APP_VERSION_NAME} (Code ${APP_VERSION_CODE})"
+          NOTES="تم بناء النسخة النهائية المضغوطة والمحمية (R8 Release) ونسخة Debug لتطبيق الكامل-طباعة الكروت (الإصدار ${APP_VERSION_NAME} - versionCode ${APP_VERSION_CODE} - وضع التوقيع: ${SIGNING_MODE}) من الفرع ${GITHUB_REF_NAME} (Commit: ${GITHUB_SHA::7}). يُنصح بتثبيت ملف alkamel-card-printer-release.apk للنسخة النهائية المخصصة للبيع."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" alkamel-card-printer-release.apk alkamel-card-printer-debug.apk --clobber
             gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
