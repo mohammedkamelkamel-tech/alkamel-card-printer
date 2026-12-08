@@ -309,24 +309,38 @@ class LicenseActivationEngineTest {
         assertTrue(expiringMessage.contains(deviceId))
         assertTrue(expiringMessage.contains("EXPIRING"))
 
-        // التحقق من تنظيف رقم الواتساب (رموز، أصفار دولية، وأرقام عربية)
+        // التحقق من اعتماد رقم واتساب البائع الرسمي (967772072056) وعدم وجود أي رقم افتراضي قديم
         assertEquals(
-            "967771234567",
-            com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.sanitizePhoneNumber("+967 771-234-567")
-        )
-        assertEquals(
-            "967771234567",
-            com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.sanitizePhoneNumber("00967٧٧١٢٣٤٥٦٧")
+            "967772072056",
+            com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.SELLER_WHATSAPP_NUMBER
         )
 
-        val directUrl = com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.buildWhatsAppUrl(
+        // التحقق من تنظيف رقم الواتساب (رموز، أصفار دولية، وأرقام عربية)
+        assertEquals(
+            "967772072056",
+            com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.sanitizePhoneNumber("+967 772-072-056")
+        )
+        assertEquals(
+            "967772072056",
+            com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.sanitizePhoneNumber("00967٧٧٢٠٧٢٠٥٦")
+        )
+
+        // التحقق من أن الرابط الافتراضي لطلب التفعيل يتجه مباشرة إلى 967772072056
+        val defaultDirectUrl = com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.buildWhatsAppUrl(
             deviceId = deviceId,
             plan = com.alkamel.cardprinter.ui.activation.RequestedPlanOption.LIFETIME,
-            sellerPhone = "+967 771 234 567",
             deviceModel = "TestPhone"
         )
-        assertTrue(directUrl.startsWith("https://api.whatsapp.com/send?phone=967771234567&text="))
-        assertTrue(directUrl.contains(deviceId))
+        assertTrue(defaultDirectUrl.startsWith("https://api.whatsapp.com/send?phone=967772072056&text="))
+        assertTrue(defaultDirectUrl.contains(deviceId))
+
+        val expiringDirectUrl = com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.buildWhatsAppUrl(
+            deviceId = deviceId,
+            plan = com.alkamel.cardprinter.ui.activation.RequestedPlanOption.EXPIRING,
+            deviceModel = "TestPhone"
+        )
+        assertTrue(expiringDirectUrl.startsWith("https://api.whatsapp.com/send?phone=967772072056&text="))
+        assertTrue(expiringDirectUrl.contains(deviceId))
 
         val genericUrl = com.alkamel.cardprinter.ui.activation.ActivationWhatsAppHelper.buildWhatsAppUrl(
             deviceId = deviceId,

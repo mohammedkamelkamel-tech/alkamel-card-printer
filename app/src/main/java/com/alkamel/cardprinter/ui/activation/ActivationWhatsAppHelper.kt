@@ -45,10 +45,10 @@ enum class WhatsAppLaunchResult {
 object ActivationWhatsAppHelper {
 
     /**
-     * رقم واتساب البائع لاستقبال طلبات التفعيل بالصيغة الدولية (أرقام فقط بدون + أو 00، مثل: 9677XXXXXXXX).
-     * يمكن تعديل هذا الثابت مباشرة برقم البائع الفعلي قبل إصدار النسخة، أو تركه فارغاً ليختار المشتري المحادثة يدوياً.
+     * رقم واتساب البائع المعتمد لاستقبال طلبات التفعيل بالصيغة الدولية (أرقام فقط بدون + أو 00).
+     * الرقم اليمني المعتمد: 967772072056 (المقابل للرقم 772072056).
      */
-    const val SELLER_WHATSAPP_NUMBER: String = "967770000000"
+    const val SELLER_WHATSAPP_NUMBER: String = "967772072056"
 
     private const val WHATSAPP_PACKAGE_NAME: String = "com.whatsapp"
     private const val WHATSAPP_BUSINESS_PACKAGE_NAME: String = "com.whatsapp.w4b"
