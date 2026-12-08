@@ -539,7 +539,7 @@ object MikrotikSyncManager {
                 targetFromDateKey = targetFromDateKey,
                 targetToDateKey = targetToDateKey
             )
-            if (repository != null && bundle.salesLogs.isNotEmpty()) {
+            if (repository != null) {
                 repository.replaceSyncedMikrotikSalesLogs(bundle.salesLogs)
             }
             Result.success(bundle.liveMetrics)
@@ -1562,7 +1562,12 @@ object MikrotikSyncManager {
             if (user.isNotBlank()) {
                 userSessionBytes[user] = (userSessionBytes[user] ?: 0L) + bytes
                 val effectiveDate = fromKey ?: tillKey ?: if (isActive) todayKey else null
-                val effectiveMillis = parseMikrotikTimestampMillis(fromRaw ?: tillRaw, referenceDateKey = referenceDateKey)
+                val primaryTimeRaw = when {
+                    fromKey != null && !fromRaw.isNullOrBlank() -> fromRaw
+                    tillKey != null && !tillRaw.isNullOrBlank() -> tillRaw
+                    else -> null
+                }
+                val effectiveMillis = parseMikrotikTimestampMillis(primaryTimeRaw, referenceDateKey = referenceDateKey)
                     ?: effectiveDate?.let { parseDateKeyToMillis(it) }
                     ?: System.currentTimeMillis()
                 if (effectiveDate != null) {
@@ -1588,8 +1593,19 @@ object MikrotikSyncManager {
         val targetedDays = LinkedHashSet<String>().apply {
             add(todayKey)
             if (routerClockDateKey != null && routerClockDateKey != todayKey) add(routerClockDateKey)
-            if (normTargetFrom != null && normTargetFrom != todayKey) add(normTargetFrom)
-            if (normTargetTo != null && normTargetTo != todayKey) add(normTargetTo)
+            if (normTargetFrom != null) add(normTargetFrom)
+            if (normTargetTo != null) add(normTargetTo)
+            if (normTargetFrom != null && normTargetTo != null && normTargetFrom < normTargetTo) {
+                var cursor = normTargetFrom
+                var step = 0
+                while (step < 7) {
+                    val nextDay = computeOffsetDateKey(cursor, 1) ?: break
+                    if (nextDay >= normTargetTo) break
+                    add(nextDay)
+                    cursor = nextDay
+                    step++
+                }
+            }
         }
 
         for (day in targetedDays) {
@@ -1825,7 +1841,11 @@ object MikrotikSyncManager {
         }
 
         // Reconcile currently active Hotspot/User Manager users if still absent from session history
-        val nowMillis = System.currentTimeMillis()
+        val todayAnchorMillis = if (todayKey == DateTimeUtils.todayDateKey()) {
+            System.currentTimeMillis()
+        } else {
+            parseDateKeyToMillis(todayKey)
+        }
         vlanLookup.activeUserHint.forEach { (user, hint) ->
             if (user.isNotBlank()) {
                 val vlanLabel = resolveVlanOrPort(
@@ -1836,7 +1856,7 @@ object MikrotikSyncManager {
                 )
                 updateUserVlan(user, vlanLabel)
                 if (user !in earliestSessionDateByUser) {
-                    recordActivationDate(user, todayKey, nowMillis)
+                    recordActivationDate(user, todayKey, todayAnchorMillis)
                 }
             }
         }
@@ -1985,12 +2005,14 @@ object MikrotikSyncManager {
                     printMethod = PrintMethod.PDF_A4_GRID,
                     operationType = SaleOperationType.DIRECT_SALE,
                     dateKey = dKey,
-                    createdAt = bucket.latestMillis
+                    createdAt = bucket.latestMillis.takeIf { it > 0L } ?: parseDateKeyToMillis(dKey)
                 )
             }
             syncedSalesLogs = recentIndividualPaymentLogs + groupedOlderLogs
         } else {
-            // Router cleared old sessions & has no payments: derive all-time consumed sales from USED + EXPIRED cards
+            // Router cleared old sessions & has no payments: derive all-time consumed sales from USED + EXPIRED cards.
+            // Keep dateKey blank and createdAt = 0L because these historical cards have no verified sale date,
+            // so they NEVER leak into today's or any specific selected date range.
             val consumedCards = cards.filter { it.status != CardStatus.UNUSED }
             val byPkg = consumedCards.groupBy { it.packageName.ifBlank { "يوزر منجر" } }
             var totalAmt = 0.0
@@ -2013,8 +2035,8 @@ object MikrotikSyncManager {
                     downloadMb = sumMb,
                     printMethod = PrintMethod.PDF_A4_GRID,
                     operationType = SaleOperationType.DIRECT_SALE,
-                    dateKey = todayKey,
-                    createdAt = System.currentTimeMillis()
+                    dateKey = "",
+                    createdAt = 0L
                 )
             }
             allTimeSales = PeriodSalesSummary(
@@ -2054,7 +2076,6 @@ object MikrotikSyncManager {
         cards: List<CardEntity>,
         packages: List<CardPackageEntity>
     ): UserManagerSalesSyncBundle {
-        val todayKey = DateTimeUtils.todayDateKey()
         val priceByPackage = HashMap<String, Double>()
         packages.forEach { priceByPackage[it.name.trim().lowercase()] = it.price }
 
@@ -2068,6 +2089,8 @@ object MikrotikSyncManager {
             val sumAmt = pkgCards.size * unit
             val sumMb = pkgCards.sumOf { it.dataUsageMb }
             totalAmt += sumAmt
+            // Undated fallback rows intentionally leave dateKey blank and createdAt = 0L
+            // so they only contribute to all-time totals and never pollute a specific date range.
             PrintSalesLogEntity(
                 cardUsername = "كروت مستهلكة • $pkg (${pkgCards.size} كرت)",
                 packageName = pkg,
@@ -2080,8 +2103,8 @@ object MikrotikSyncManager {
                 downloadMb = sumMb,
                 printMethod = PrintMethod.PDF_A4_GRID,
                 operationType = SaleOperationType.DIRECT_SALE,
-                dateKey = todayKey,
-                createdAt = System.currentTimeMillis()
+                dateKey = "",
+                createdAt = 0L
             )
         }
         val allTime = PeriodSalesSummary(

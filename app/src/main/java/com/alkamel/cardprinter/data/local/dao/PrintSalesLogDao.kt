@@ -14,6 +14,9 @@ interface PrintSalesLogDao {
     @Query("SELECT * FROM print_sales_logs ORDER BY createdAt DESC")
     fun observeAllSalesLogs(): Flow<List<PrintSalesLogEntity>>
 
+    @Query("SELECT * FROM print_sales_logs ORDER BY createdAt DESC")
+    suspend fun getAllSalesLogsOnce(): List<PrintSalesLogEntity>
+
     @Query("SELECT * FROM print_sales_logs WHERE dateKey BETWEEN :fromDateKey AND :toDateKey ORDER BY createdAt DESC")
     fun observeSalesLogsBetween(fromDateKey: String, toDateKey: String): Flow<List<PrintSalesLogEntity>>
 

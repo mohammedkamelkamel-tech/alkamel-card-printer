@@ -294,6 +294,7 @@ class CardPrinterRepository(private val database: AlkamelDatabase) {
     suspend fun deleteTemplate(template: CardTemplateEntity): Result<Unit> = safeDbCall { templateDao.deleteTemplate(template) }
 
     fun observeAllSalesLogs(): Flow<List<PrintSalesLogEntity>> = salesDao.observeAllSalesLogs()
+    suspend fun getAllSalesLogsOnce(): List<PrintSalesLogEntity> = salesDao.getAllSalesLogsOnce()
     fun observeSalesLogsBetween(fromDateKey: String, toDateKey: String): Flow<List<PrintSalesLogEntity>> =
         salesDao.observeSalesLogsBetween(fromDateKey, toDateKey)
     suspend fun recordSalesLog(log: PrintSalesLogEntity): Result<Long> = safeDbCall { salesDao.insertSalesLog(log) }

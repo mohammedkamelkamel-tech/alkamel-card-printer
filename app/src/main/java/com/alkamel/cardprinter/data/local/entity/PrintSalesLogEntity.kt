@@ -6,6 +6,7 @@ import androidx.room.PrimaryKey
 import com.alkamel.cardprinter.data.local.model.PrintMethod
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
 import com.alkamel.cardprinter.data.local.util.DateTimeUtils
+import java.util.TimeZone
 
 @Entity(
     tableName = "print_sales_logs",
@@ -31,15 +32,73 @@ data class PrintSalesLogEntity(
 )
 
 /**
- * Returns the canonical yyyy-MM-dd date key for this sales log entry, normalizing
- * slash-formatted dates (e.g. 2026/12/05) and falling back to [createdAt] when blank.
+ * Resolves the canonical local-timezone epoch timestamp for this sales log entry:
+ * - If [dateKey] is a valid calendar date, preserves [createdAt] when it falls on that exact local day
+ *   (or parses any explicit time in [dateKey]), otherwise anchors to `00:00:00.000` of that local day.
+ * - If [dateKey] is blank and [createdAt] > 0, uses [createdAt] directly in [timeZone].
+ * - If [dateKey] is non-blank and unparseable (or blank with [createdAt] <= 0), returns null so the
+ *   record is strictly excluded from any date-bounded query instead of leaking into today's range.
  */
-fun PrintSalesLogEntity.normalizedDateKey(): String {
-    val clean = dateKey.trim().replace('/', '-')
-    if (clean.length >= 10 && clean[4] == '-' && clean[7] == '-') {
-        return clean.substring(0, 10)
+fun PrintSalesLogEntity.effectiveTimestampMillis(
+    timeZone: TimeZone = TimeZone.getDefault()
+): Long? {
+    val rawKey = dateKey.trim()
+    if (rawKey.isNotEmpty()) {
+        val canonical = DateTimeUtils.canonicalDateKey(rawKey) ?: return null
+        if (createdAt > 0L && DateTimeUtils.formatDateKey(createdAt, timeZone) == canonical) {
+            return createdAt
+        }
+        return DateTimeUtils.parseDateTimeMillis(rawKey, timeZone)
+            ?: DateTimeUtils.startOfDayMillis(canonical, timeZone)
     }
-    return DateTimeUtils.formatDateKey(createdAt)
+    return createdAt.takeIf { it > 0L }
+}
+
+/**
+ * Returns the canonical `yyyy-MM-dd` local-timezone date key for this sales log entry,
+ * or empty string when the entry has no valid date/timestamp (e.g. undated historical fallback).
+ */
+fun PrintSalesLogEntity.normalizedDateKey(
+    timeZone: TimeZone = TimeZone.getDefault()
+): String {
+    val ts = effectiveTimestampMillis(timeZone) ?: return ""
+    return DateTimeUtils.formatDateKey(ts, timeZone)
+}
+
+/**
+ * Strictly checks whether this sales log entry falls inside `[fromDate 00:00:00.000, toDate 23:59:59.999]`
+ * in the device's local [timeZone]. Any record with an invalid/missing date or timestamp outside the
+ * exact millisecond bounds is strictly excluded.
+ */
+fun PrintSalesLogEntity.isWithinLocalDateRange(
+    fromDate: String?,
+    toDate: String?,
+    timeZone: TimeZone = TimeZone.getDefault()
+): Boolean {
+    val logMillis = effectiveTimestampMillis(timeZone) ?: return false
+    val logDateKey = DateTimeUtils.formatDateKey(logMillis, timeZone)
+
+    val rawFrom = fromDate?.trim().orEmpty()
+    val rawTo = toDate?.trim().orEmpty()
+    val canonicalFrom = if (rawFrom.isNotEmpty()) {
+        DateTimeUtils.canonicalDateKey(rawFrom) ?: return false
+    } else {
+        null
+    }
+    val canonicalTo = if (rawTo.isNotEmpty()) {
+        DateTimeUtils.canonicalDateKey(rawTo) ?: return false
+    } else {
+        null
+    }
+
+    val startMillis = canonicalFrom?.let { DateTimeUtils.startOfDayMillis(it, timeZone) ?: return false }
+    val endMillis = canonicalTo?.let { DateTimeUtils.endOfDayMillis(it, timeZone) ?: return false }
+
+    val afterFrom = (startMillis == null || logMillis >= startMillis) &&
+        (canonicalFrom == null || logDateKey >= canonicalFrom)
+    val beforeTo = (endMillis == null || logMillis <= endMillis) &&
+        (canonicalTo == null || logDateKey <= canonicalTo)
+    return afterFrom && beforeTo
 }
 
 /**

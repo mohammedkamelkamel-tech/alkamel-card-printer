@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
+import com.alkamel.cardprinter.data.local.entity.normalizedDateKey
 import com.alkamel.cardprinter.data.local.util.DateTimeUtils
 import com.alkamel.cardprinter.ui.theme.AlkamelTheme
 import java.util.Calendar
@@ -541,12 +542,10 @@ fun SalesScreen(
 @Composable
 private fun SalesRecordCard(log: PrintSalesLogEntity) {
     val dateDisplay = remember(log.dateKey, log.createdAt) {
-        val raw = log.dateKey.trim()
-        if (raw.isNotBlank()) {
-            raw.replace('-', '/')
-        } else {
-            DateTimeUtils.formatDateKey(log.createdAt).replace('-', '/')
-        }
+        log.normalizedDateKey()
+            .takeIf { it.isNotBlank() }
+            ?.replace('-', '/')
+            ?: "-"
     }
     val packageDisplay = remember(log.packageName, log.cardsCount) {
         val base = log.packageName.trim().ifBlank { "-" }

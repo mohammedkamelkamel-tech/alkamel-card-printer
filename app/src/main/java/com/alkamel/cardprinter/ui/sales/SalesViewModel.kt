@@ -4,11 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
+import com.alkamel.cardprinter.data.local.entity.isWithinLocalDateRange
 import com.alkamel.cardprinter.data.local.entity.normalizedDateKey
 import com.alkamel.cardprinter.data.local.util.DateTimeUtils
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
 import com.alkamel.cardprinter.data.session.LocalSessionHolder
+import java.util.Locale
+import java.util.TimeZone
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,6 +39,7 @@ data class SalesUiState(
     val fromDate: String = DateTimeUtils.todayDateKey(),
     val toDate: String = DateTimeUtils.todayDateKey(),
     val isShowAllMode: Boolean = false,
+    val searchQuery: String = "",
     val selectedFilter: SalesFilterOption = SalesFilterOption.ALL,
     val availableFilters: List<SalesFilterOption> = listOf(SalesFilterOption.ALL),
     val allLogs: List<PrintSalesLogEntity> = emptyList(),
@@ -49,32 +53,42 @@ data class SalesUiState(
     val errorMessage: String? = null
 )
 
-internal fun recalculateSalesState(state: SalesUiState): SalesUiState {
-    val normalizedFrom = state.fromDate.trim().replace('/', '-')
-    val normalizedTo = state.toDate.trim().replace('/', '-')
+internal fun recalculateSalesState(
+    state: SalesUiState,
+    timeZone: TimeZone = TimeZone.getDefault()
+): SalesUiState {
+    val rawFrom = state.fromDate.trim()
+    val rawTo = state.toDate.trim()
+    val parsedFrom = DateTimeUtils.canonicalDateKey(rawFrom)
+    val parsedTo = DateTimeUtils.canonicalDateKey(rawTo)
+
+    val (effectiveFrom, effectiveTo) = if (parsedFrom != null && parsedTo != null && parsedFrom > parsedTo) {
+        parsedTo to parsedFrom
+    } else {
+        (parsedFrom ?: rawFrom.replace('/', '-')) to (parsedTo ?: rawTo.replace('/', '-'))
+    }
 
     val dateFiltered = if (state.isShowAllMode) {
         state.allLogs
     } else {
         state.allLogs.filter { log ->
-            val logDate = log.normalizedDateKey()
-            val afterFrom = normalizedFrom.isBlank() || logDate >= normalizedFrom
-            val beforeTo = normalizedTo.isBlank() || logDate <= normalizedTo
-            afterFrom && beforeTo
+            log.isWithinLocalDateRange(
+                fromDate = effectiveFrom,
+                toDate = effectiveTo,
+                timeZone = timeZone
+            )
         }
     }
 
-    // Build dropdown options from the active date-scoped records (fallback to allLogs if current date has no rows yet)
-    val filterSource = if (dateFiltered.isNotEmpty()) dateFiltered else state.allLogs
-
-    val distinctVlans = filterSource
+    // Build dropdown options strictly from the active date-scoped records so other days never leak into filter choices.
+    val distinctVlans = dateFiltered
         .map { it.connectionVlan.trim() }
         .filter { it.isNotBlank() && it != "-" }
         .distinct()
         .sorted()
         .map { SalesFilterOption(SalesFilterKind.VLAN, it, it) }
 
-    val distinctPackages = filterSource
+    val distinctPackages = dateFiltered
         .map { it.packageName.trim() }
         .filter { it.isNotBlank() && it != "-" }
         .distinct()
@@ -96,7 +110,7 @@ internal fun recalculateSalesState(state: SalesUiState): SalesUiState {
         SalesFilterOption.ALL
     }
 
-    val filtered = when (activeFilter.kind) {
+    val filterMatched = when (activeFilter.kind) {
         SalesFilterKind.ALL -> dateFiltered
         SalesFilterKind.VLAN -> dateFiltered.filter {
             it.connectionVlan.trim().equals(activeFilter.value, ignoreCase = true)
@@ -106,9 +120,22 @@ internal fun recalculateSalesState(state: SalesUiState): SalesUiState {
         }
     }
 
+    val normalizedQuery = DateTimeUtils.normalizeAsciiDigits(state.searchQuery.trim())
+    val filtered = if (normalizedQuery.isBlank()) {
+        filterMatched
+    } else {
+        filterMatched.filter { log ->
+            log.cardUsername.contains(normalizedQuery, ignoreCase = true) ||
+                log.packageName.contains(normalizedQuery, ignoreCase = true) ||
+                log.connectionVlan.contains(normalizedQuery, ignoreCase = true) ||
+                log.serverAccount.contains(normalizedQuery, ignoreCase = true) ||
+                log.normalizedDateKey(timeZone).contains(normalizedQuery, ignoreCase = true)
+        }
+    }
+
     return state.copy(
-        fromDate = normalizedFrom,
-        toDate = normalizedTo,
+        fromDate = effectiveFrom,
+        toDate = effectiveTo,
         availableFilters = options,
         selectedFilter = activeFilter,
         visibleLogs = filtered,
@@ -167,11 +194,12 @@ class SalesViewModel(
 
     fun onFromDateChange(value: String) {
         _uiState.update { current ->
-            val clean = value.trim().replace('/', '-')
-            val adjustedTo = if (clean.isNotBlank() && current.toDate.isNotBlank() && clean > current.toDate) {
+            val clean = DateTimeUtils.canonicalDateKey(value) ?: value.trim().replace('/', '-')
+            val currentTo = DateTimeUtils.canonicalDateKey(current.toDate) ?: current.toDate.trim().replace('/', '-')
+            val adjustedTo = if (clean.isNotBlank() && currentTo.isNotBlank() && clean > currentTo) {
                 clean
             } else {
-                current.toDate
+                currentTo
             }
             recalculateSalesState(
                 current.copy(
@@ -185,11 +213,12 @@ class SalesViewModel(
 
     fun onToDateChange(value: String) {
         _uiState.update { current ->
-            val clean = value.trim().replace('/', '-')
-            val adjustedFrom = if (clean.isNotBlank() && current.fromDate.isNotBlank() && clean < current.fromDate) {
+            val clean = DateTimeUtils.canonicalDateKey(value) ?: value.trim().replace('/', '-')
+            val currentFrom = DateTimeUtils.canonicalDateKey(current.fromDate) ?: current.fromDate.trim().replace('/', '-')
+            val adjustedFrom = if (clean.isNotBlank() && currentFrom.isNotBlank() && clean < currentFrom) {
                 clean
             } else {
-                current.fromDate
+                currentFrom
             }
             recalculateSalesState(
                 current.copy(
@@ -198,6 +227,12 @@ class SalesViewModel(
                     isShowAllMode = false
                 )
             )
+        }
+    }
+
+    fun onSearchQueryChange(query: String) {
+        _uiState.update { current ->
+            recalculateSalesState(current.copy(searchQuery = query))
         }
     }
 
@@ -282,8 +317,8 @@ class SalesViewModel(
         }
         if (_uiState.value.isSyncing) return
         val snapshot = _uiState.value
-        val targetFrom = if (snapshot.isShowAllMode) null else snapshot.fromDate.takeIf { it.isNotBlank() }
-        val targetTo = if (snapshot.isShowAllMode) null else snapshot.toDate.takeIf { it.isNotBlank() }
+        val targetFrom = if (snapshot.isShowAllMode) null else DateTimeUtils.canonicalDateKey(snapshot.fromDate)
+        val targetTo = if (snapshot.isShowAllMode) null else DateTimeUtils.canonicalDateKey(snapshot.toDate)
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
             // Pass cards = emptyList() so MikrotikSyncManager loads lightweight CardSalesMeta instead of 47k full entities
@@ -298,10 +333,17 @@ class SalesViewModel(
             ).onSuccess { metrics ->
                 LocalSessionHolder.updateConnectionStatus(isConnected = true, errorMessage = null)
                 LocalSessionHolder.updateLiveReportsMetrics(metrics)
-                _uiState.update {
-                    it.copy(
-                        isSyncing = false,
-                        statusMessage = "تم تحديث مبيعات يوزر منجر (${metrics.todaySales.totalCards} كرت اليوم • ${metrics.allTimeSales.totalCards} إجمالي)."
+                val latestLogs = repository.getAllSalesLogsOnce()
+                _uiState.update { current ->
+                    val recalculated = recalculateSalesState(
+                        current.copy(
+                            allLogs = latestLogs,
+                            isSyncing = false
+                        )
+                    )
+                    val amountText = String.format(Locale.US, "%.2f", recalculated.totalAmount)
+                    recalculated.copy(
+                        statusMessage = "تم تحديث المبيعات للنطاق المحدد (${recalculated.totalCardsCount} كرت • $amountText ريال)."
                     )
                 }
             }.onFailure { err ->

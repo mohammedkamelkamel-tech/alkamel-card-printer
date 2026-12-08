@@ -2,7 +2,7 @@ package com.alkamel.cardprinter.data.local.model
 
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
-import com.alkamel.cardprinter.data.local.util.DateTimeUtils
+import com.alkamel.cardprinter.data.local.entity.normalizedDateKey
 import com.alkamel.cardprinter.data.mikrotik.MikrotikVlanInterfaceTraffic
 import java.util.Locale
 
@@ -91,7 +91,8 @@ object TopSalesAnalytics {
 
         val logsByDay = LinkedHashMap<String, MutableList<PrintSalesLogEntity>>()
         logs.forEach { log ->
-            val key = log.dateKey.trim().ifBlank { DateTimeUtils.formatDateKey(log.createdAt) }
+            val key = log.normalizedDateKey()
+            if (key.isBlank()) return@forEach
             logsByDay.getOrPut(key) { ArrayList() }.add(log)
         }
 
