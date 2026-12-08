@@ -203,5 +203,84 @@ class TopSalesAnalyticsTest {
         assertEquals("512 KB", TopSalesAnalytics.formatDataMb(0.5))
         assertEquals("250.5 MB", TopSalesAnalytics.formatDataMb(250.5))
         assertEquals("2.50 GB", TopSalesAnalytics.formatDataMb(2560.0))
+
+        assertEquals("0 B", TopSalesAnalytics.formatBytesBinary(0L))
+        assertEquals("949.6 MiB", TopSalesAnalytics.formatBytesBinary(995_727_770L))
+        assertEquals("26.33 GiB", TopSalesAnalytics.formatBytesBinary(27_273_042_330L + 995_727_770L))
+        assertEquals("41.72 GiB", TopSalesAnalytics.formatBytesBinary(40_157_941_760L + 4_633_247_744L))
+    }
+
+    @Test
+    fun testLiveMikrotikVlanTrafficRanksAp20AboveAp180AndPreservesLinkedSales() {
+        val vlanRecords = listOf(
+            mapOf("name" to "AP-180", "vlan-id" to "180", "interface" to "bridge1", "running" to "true", "disabled" to "false"),
+            mapOf("name" to "AP-20", "vlan-id" to "20", "interface" to "bridge1", "running" to "true", "disabled" to "false")
+        )
+        val interfaceRecords = listOf(
+            // Non-VLAN physical interface must be excluded from VLAN traffic ranking
+            mapOf("name" to "ether1", "type" to "ether", "tx-byte" to "999999999999", "rx-byte" to "999999999999", "running" to "true"),
+            // Real MikroTik VLAN interface counters matching screenshots:
+            // AP-180: 25.4 GiB Tx + 949.6 MiB Rx ~= 26.33 GiB
+            mapOf("name" to "AP-180", "type" to "vlan", "tx-byte" to "27273042330", "rx-byte" to "995727770", "running" to "true"),
+            // AP-20: 37.4 GiB Tx + 4418.6 MiB Rx ~= 41.72 GiB
+            mapOf("name" to "AP-20", "type" to "vlan", "tx-byte" to "40157941760", "rx-byte" to "4633247744", "running" to "true")
+        )
+
+        val liveTraffics = com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager.mergeVlanInterfaceTraffic(
+            vlanRecords = vlanRecords,
+            interfaceRecords = interfaceRecords
+        )
+        assertEquals(2, liveTraffics.size)
+        assertEquals("AP-20", liveTraffics[0].interfaceName)
+        assertEquals("AP-180", liveTraffics[1].interfaceName)
+
+        // Sales logs contain an inflated 951 GB session counter on AP-180; real router Tx+Rx MUST NOT be distorted
+        val salesLogs = listOf(
+            PrintSalesLogEntity(
+                cardUsername = "batch_ap180",
+                packageName = "200",
+                cardsCount = 13,
+                totalAmount = 5100.0,
+                connectionVlan = "AP-180 (VLAN 180)",
+                downloadMb = 974059.0, // ~951 GB distorted log value
+                dateKey = "2026-12-08",
+                operationType = SaleOperationType.DIRECT_SALE
+            ),
+            PrintSalesLogEntity(
+                cardUsername = "batch_ap20",
+                packageName = "200",
+                cardsCount = 71,
+                totalAmount = 8360.0,
+                connectionVlan = "AP-20 (VLAN 20)",
+                downloadMb = 39034.0,
+                dateKey = "2026-12-08",
+                operationType = SaleOperationType.DIRECT_SALE
+            )
+        )
+
+        val ranking = TopSalesAnalytics.buildVlanDataUsageRanking(
+            logs = salesLogs,
+            liveVlanTraffics = liveTraffics
+        )
+        assertTrue(ranking.isLiveRouterInterfaceData)
+        assertEquals(2, ranking.items.size)
+
+        // #1 MUST be AP-20 (41.72 GiB) with its linked 71 cards / 8360 SAR
+        assertEquals(1, ranking.items[0].rank)
+        assertEquals("AP-20 (VLAN 20)", ranking.items[0].vlanName)
+        assertEquals("41.72 GiB", ranking.items[0].totalDownloadLabel)
+        assertEquals("37.40 GiB", ranking.items[0].txLabel)
+        assertEquals("4.32 GiB", ranking.items[0].rxLabel)
+        assertEquals(71, ranking.items[0].cardsCount)
+        assertEquals(8360.0, ranking.items[0].totalSalesAmount, 0.01)
+
+        // #2 MUST be AP-180 (26.33 GiB) with its linked 13 cards / 5100 SAR
+        assertEquals(2, ranking.items[1].rank)
+        assertEquals("AP-180 (VLAN 180)", ranking.items[1].vlanName)
+        assertEquals("26.33 GiB", ranking.items[1].totalDownloadLabel)
+        assertEquals("25.40 GiB", ranking.items[1].txLabel)
+        assertEquals("949.6 MiB", ranking.items[1].rxLabel)
+        assertEquals(13, ranking.items[1].cardsCount)
+        assertEquals(5100.0, ranking.items[1].totalSalesAmount, 0.01)
     }
 }

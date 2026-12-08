@@ -132,7 +132,8 @@ object MikrotikSyncManager {
         val interfaceByMac: Map<String, String> = emptyMap(),
         val interfaceByIp: Map<String, String> = emptyMap(),
         val activeUserHint: Map<String, Triple<String, String, String>> = emptyMap(),
-        val subnets: List<RouterCidrInterface> = emptyList()
+        val subnets: List<RouterCidrInterface> = emptyList(),
+        val vlanInterfaceTraffics: List<MikrotikVlanInterfaceTraffic> = emptyList()
     )
 
     internal data class UserLastSeenInfo(
@@ -448,6 +449,33 @@ object MikrotikSyncManager {
             repository.replaceSessionsForUser(cleanUser, sorted)
             Result.success(sorted)
         } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            client.close()
+        }
+    }
+
+    /**
+     * Fast direct fetch of real MikroTik VLAN interface traffic counters (tx-byte & rx-byte)
+     * from /interface/vlan/print and /interface/print (RouterOS v6 & v7).
+     */
+    suspend fun fetchVlanInterfaceTraffics(
+        credentials: MikrotikCredentials
+    ): Result<List<MikrotikVlanInterfaceTraffic>> = withContext(Dispatchers.IO) {
+        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 15000)
+        try {
+            val loginRes = client.connectAndLogin(credentials)
+            if (loginRes.isFailure) {
+                return@withContext Result.failure(
+                    loginRes.exceptionOrNull() ?: IllegalStateException("تعذر الاتصال بسيرفر المايكروتيك")
+                )
+            }
+            val vlanRecords = fetchVlanRecordsBestEffort(client, credentials)
+            val ifaceRecords = fetchInterfaceCountersBestEffort(client, credentials)
+            Result.success(mergeVlanInterfaceTraffic(vlanRecords, ifaceRecords))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             Result.failure(e)
         } finally {
             client.close()
@@ -2012,6 +2040,7 @@ object MikrotikSyncManager {
             weeklySales = weeklySales,
             monthlySales = monthlySales,
             allTimeSales = allTimeSales,
+            vlanInterfaceTraffics = vlanLookup.vlanInterfaceTraffics,
             sessionsScannedCount = sessionsScanned,
             paymentsScannedCount = paymentsCount,
             sourceNote = sourceNote
@@ -2444,28 +2473,23 @@ object MikrotikSyncManager {
         val activeUserHint = HashMap<String, Triple<String, String, String>>()
         val subnets = ArrayList<RouterCidrInterface>()
 
-        // 1. /interface/vlan/print
-        runCatching {
-            client.ensureConnected(credentials)
-            val res = client.execute(
-                "/interface/vlan/print",
-                listOf("=.proplist=name,vlan-id,interface"),
-                timeoutMs = 8_000
-            ).getOrNull()
-            res?.takeIf { it.isSuccess }?.records?.forEach { r ->
-                val name = r["name"].orEmpty().trim()
-                val vid = r["vlan-id"].orEmpty().trim()
-                val parent = r["interface"].orEmpty().trim().lowercase()
-                if (name.isBlank() && vid.isBlank()) return@forEach
-                val displayLabel = formatVlanDisplayLabel(name, vid)
-                if (name.isNotBlank()) vlanByName[name.lowercase()] = displayLabel
-                if (vid.isNotBlank()) vlanById[vid] = displayLabel
-                if (parent.isNotBlank()) {
-                    val list = vlansByParent.getOrPut(parent) { ArrayList() }
-                    if (displayLabel !in list) list.add(displayLabel)
-                }
+        // 1. /interface/vlan/print + /interface/print (real tx-byte & rx-byte counters per VLAN)
+        val vlanRecords = fetchVlanRecordsBestEffort(client, credentials)
+        vlanRecords.forEach { r ->
+            val name = r["name"].orEmpty().trim()
+            val vid = r["vlan-id"].orEmpty().trim()
+            val parent = r["interface"].orEmpty().trim().lowercase()
+            if (name.isBlank() && vid.isBlank()) return@forEach
+            val displayLabel = formatVlanDisplayLabel(name, vid)
+            if (name.isNotBlank()) vlanByName[name.lowercase()] = displayLabel
+            if (vid.isNotBlank()) vlanById[vid] = displayLabel
+            if (parent.isNotBlank()) {
+                val list = vlansByParent.getOrPut(parent) { ArrayList() }
+                if (displayLabel !in list) list.add(displayLabel)
             }
         }
+        val interfaceCounterRecords = fetchInterfaceCountersBestEffort(client, credentials)
+        val vlanInterfaceTraffics = mergeVlanInterfaceTraffic(vlanRecords, interfaceCounterRecords)
 
         // 2. /ip/hotspot/print (maps hotspot server name -> interface)
         runCatching {
@@ -2573,8 +2597,203 @@ object MikrotikSyncManager {
             interfaceByMac = ifaceByMac,
             interfaceByIp = ifaceByIp,
             activeUserHint = activeUserHint,
-            subnets = subnets
+            subnets = subnets,
+            vlanInterfaceTraffics = vlanInterfaceTraffics
         )
+    }
+
+    private suspend fun fetchVlanRecordsBestEffort(
+        client: MikrotikApiClient,
+        credentials: MikrotikCredentials
+    ): List<Map<String, String>> {
+        val withStatsAndProps = runCatching {
+            client.ensureConnected(credentials)
+            client.execute(
+                "/interface/vlan/print",
+                listOf("=.proplist=name,vlan-id,interface,running,disabled,tx-byte,rx-byte"),
+                timeoutMs = 8_000
+            ).getOrNull()
+        }.getOrNull()
+        if (withStatsAndProps?.isSuccess == true && withStatsAndProps.records.isNotEmpty()) {
+            return withStatsAndProps.records
+        }
+        val basic = runCatching {
+            client.ensureConnected(credentials)
+            client.execute(
+                "/interface/vlan/print",
+                listOf("=.proplist=name,vlan-id,interface"),
+                timeoutMs = 8_000
+            ).getOrNull()
+        }.getOrNull()
+        return basic?.takeIf { it.isSuccess }?.records.orEmpty()
+    }
+
+    private suspend fun fetchInterfaceCountersBestEffort(
+        client: MikrotikApiClient,
+        credentials: MikrotikCredentials
+    ): List<Map<String, String>> {
+        fun hasByteCounters(records: List<Map<String, String>>): Boolean =
+            records.any { r ->
+                !r["tx-byte"].isNullOrBlank() ||
+                    !r["rx-byte"].isNullOrBlank() ||
+                    !r["tx-bytes"].isNullOrBlank() ||
+                    !r["rx-bytes"].isNullOrBlank()
+            }
+
+        // 1. Standard RouterOS v6 & v7 /interface/print with compact proplist
+        val first = runCatching {
+            client.ensureConnected(credentials)
+            client.execute(
+                "/interface/print",
+                listOf("=.proplist=name,type,tx-byte,rx-byte,running,disabled"),
+                timeoutMs = 8_000
+            ).getOrNull()
+        }.getOrNull()
+        if (first?.isSuccess == true && hasByteCounters(first.records)) {
+            return first.records
+        }
+
+        // 2. RouterOS builds requiring =stats= to expose tx-byte / rx-byte
+        val withStats = runCatching {
+            client.ensureConnected(credentials)
+            client.execute(
+                "/interface/print",
+                listOf("=stats=", "=.proplist=name,type,tx-byte,rx-byte,running,disabled"),
+                timeoutMs = 8_000
+            ).getOrNull()
+        }.getOrNull()
+        if (withStats?.isSuccess == true && hasByteCounters(withStats.records)) {
+            return withStats.records
+        }
+
+        // 3. Fallback without proplist in case RouterOS rejects combining =stats= and =.proplist=
+        val rawStats = runCatching {
+            client.ensureConnected(credentials)
+            client.execute(
+                "/interface/print",
+                listOf("=stats="),
+                timeoutMs = 10_000
+            ).getOrNull()
+        }.getOrNull()
+        if (rawStats?.isSuccess == true && rawStats.records.isNotEmpty()) {
+            return rawStats.records
+        }
+
+        return first?.takeIf { it.isSuccess }?.records.orEmpty()
+    }
+
+    internal fun mergeVlanInterfaceTraffic(
+        vlanRecords: List<Map<String, String>>,
+        interfaceRecords: List<Map<String, String>>
+    ): List<MikrotikVlanInterfaceTraffic> {
+        data class VlanMeta(
+            val name: String,
+            val vlanId: String,
+            val parentInterface: String,
+            val isRunning: Boolean,
+            val isDisabled: Boolean,
+            val txBytes: Long,
+            val rxBytes: Long
+        )
+
+        val vlanMetaByKey = LinkedHashMap<String, VlanMeta>()
+        vlanRecords.forEach { r ->
+            val name = r["name"].orEmpty().trim()
+            if (name.isBlank()) return@forEach
+            val key = name.lowercase(Locale.US)
+            vlanMetaByKey[key] = VlanMeta(
+                name = name,
+                vlanId = r["vlan-id"].orEmpty().trim(),
+                parentInterface = r["interface"].orEmpty().trim(),
+                isRunning = !r["running"].equals("false", ignoreCase = true),
+                isDisabled = r["disabled"].equals("true", ignoreCase = true),
+                txBytes = parseRouterOsByteCounter(r["tx-byte"] ?: r["tx-bytes"]),
+                rxBytes = parseRouterOsByteCounter(r["rx-byte"] ?: r["rx-bytes"])
+            )
+        }
+
+        val mergedByKey = LinkedHashMap<String, MikrotikVlanInterfaceTraffic>()
+
+        interfaceRecords.forEach { r ->
+            val name = r["name"].orEmpty().trim()
+            if (name.isBlank()) return@forEach
+            val key = name.lowercase(Locale.US)
+            val meta = vlanMetaByKey[key]
+            val isVlanType = r["type"].equals("vlan", ignoreCase = true)
+            if (meta == null && !isVlanType) return@forEach
+
+            val tx = parseRouterOsByteCounter(r["tx-byte"] ?: r["tx-bytes"] ?: r["bytes-out"])
+            val rx = parseRouterOsByteCounter(r["rx-byte"] ?: r["rx-bytes"] ?: r["bytes-in"])
+            val finalTx = if (tx > 0L || rx > 0L) tx else (meta?.txBytes ?: 0L)
+            val finalRx = if (tx > 0L || rx > 0L) rx else (meta?.rxBytes ?: 0L)
+            val vid = meta?.vlanId.orEmpty()
+            val canonicalName = meta?.name ?: name
+            val running = if (r.containsKey("running")) {
+                r["running"].equals("true", ignoreCase = true)
+            } else {
+                meta?.isRunning ?: true
+            }
+            val disabled = if (r.containsKey("disabled")) {
+                r["disabled"].equals("true", ignoreCase = true)
+            } else {
+                meta?.isDisabled ?: false
+            }
+
+            mergedByKey[key] = MikrotikVlanInterfaceTraffic(
+                interfaceName = canonicalName,
+                vlanId = vid,
+                displayLabel = formatVlanDisplayLabel(canonicalName, vid),
+                parentInterface = meta?.parentInterface.orEmpty(),
+                txBytes = finalTx,
+                rxBytes = finalRx,
+                isRunning = running,
+                isDisabled = disabled
+            )
+        }
+
+        // Preserve any VLAN declared in /interface/vlan/print even if /interface/print omitted it
+        vlanMetaByKey.forEach { (key, meta) ->
+            if (!mergedByKey.containsKey(key)) {
+                mergedByKey[key] = MikrotikVlanInterfaceTraffic(
+                    interfaceName = meta.name,
+                    vlanId = meta.vlanId,
+                    displayLabel = formatVlanDisplayLabel(meta.name, meta.vlanId),
+                    parentInterface = meta.parentInterface,
+                    txBytes = meta.txBytes,
+                    rxBytes = meta.rxBytes,
+                    isRunning = meta.isRunning,
+                    isDisabled = meta.isDisabled
+                )
+            }
+        }
+
+        return mergedByKey.values.sortedWith(
+            compareByDescending<MikrotikVlanInterfaceTraffic> { it.totalBytes }
+                .thenByDescending { it.txBytes }
+                .thenBy { it.displayLabel.lowercase(Locale.US) }
+        )
+    }
+
+    internal fun parseRouterOsByteCounter(raw: String?): Long {
+        val text = raw?.trim().orEmpty()
+        if (text.isBlank()) return 0L
+        val digitsOnly = text.replace(",", "").replace(" ", "")
+        digitsOnly.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
+        val match = Regex("""^(\d+(?:\.\d+)?)\s*([KMGT]?i?B)$""", RegexOption.IGNORE_CASE).find(text)
+        if (match != null) {
+            val value = match.groupValues[1].toDoubleOrNull() ?: return 0L
+            val unit = match.groupValues[2].lowercase(Locale.US)
+            val multiplier = when (unit) {
+                "b" -> 1.0
+                "kb", "kib" -> 1024.0
+                "mb", "mib" -> 1024.0 * 1024.0
+                "gb", "gib" -> 1024.0 * 1024.0 * 1024.0
+                "tb", "tib" -> 1024.0 * 1024.0 * 1024.0 * 1024.0
+                else -> 1.0
+            }
+            return (value * multiplier).toLong().coerceAtLeast(0L)
+        }
+        return 0L
     }
 
     private fun formatVlanDisplayLabel(name: String, vlanId: String): String {

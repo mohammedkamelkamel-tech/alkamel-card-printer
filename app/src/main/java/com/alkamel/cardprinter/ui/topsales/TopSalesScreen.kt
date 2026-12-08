@@ -365,6 +365,24 @@ fun TopSalesScreen(
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp),
                                 modifier = Modifier.fillMaxSize()
                             ) {
+                                if (state.vlanRanking.isLiveRouterInterfaceData) {
+                                    item(key = "live_vlan_source_banner") {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = ext.reportTeal.copy(alpha = 0.12f),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = "مصدر الاستهلاك: عدادات واجهات الفيلان الحقيقية في الميكروتك (Tx + Rx Bytes)",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = ext.reportTeal,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
                                 if (vlanItems.isEmpty()) {
                                     item(key = "no_named_vlans") {
                                         Card(
@@ -721,6 +739,30 @@ private fun VlanDataUsageRankCard(
                 trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                 strokeCap = StrokeCap.Round
             )
+
+            // Exact MikroTik Interface Tx / Rx Bytes Breakdown when reading live router VLAN counters
+            if (item.txLabel.isNotBlank() && item.rxLabel.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "تفاصيل السحب (الميكروتك):",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Medium
+                    )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                            text = "Tx: ${item.txLabel}  •  Rx: ${item.rxLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tierColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
 
             // Bottom Details Row: Cards Count • Sessions/Operations • Sales Amount
             Row(

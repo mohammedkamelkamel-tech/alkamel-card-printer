@@ -8,6 +8,7 @@ import com.alkamel.cardprinter.data.local.model.TopSalesAnalytics
 import com.alkamel.cardprinter.data.local.model.VlanDataUsageRankingResult
 import com.alkamel.cardprinter.data.local.util.DateTimeUtils
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
+import com.alkamel.cardprinter.data.mikrotik.MikrotikVlanInterfaceTraffic
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
 import com.alkamel.cardprinter.data.session.LocalSessionHolder
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +37,7 @@ data class TopSalesUiState(
     val fromDate: String = DateTimeUtils.monthStartDateKey(),
     val toDate: String = DateTimeUtils.todayDateKey(),
     val allLogs: List<PrintSalesLogEntity> = emptyList(),
+    val liveVlanTraffics: List<MikrotikVlanInterfaceTraffic> = emptyList(),
     val filteredLogsCount: Int = 0,
     val dailyTopPackages: List<DailyTopPackagesGroup> = emptyList(),
     val totalDailyCards: Int = 0,
@@ -43,6 +45,7 @@ data class TopSalesUiState(
     val vlanRanking: VlanDataUsageRankingResult = VlanDataUsageRankingResult(),
     val isConnectedToMikrotik: Boolean = false,
     val isSyncing: Boolean = false,
+    val isRefreshingVlans: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null
 )
@@ -58,24 +61,32 @@ class TopSalesViewModel(
         viewModelScope.launch {
             combine(
                 LocalSessionHolder.activeSession,
+                LocalSessionHolder.liveVlanTraffics,
                 repository.observeAllSalesLogs()
-            ) { session, logs ->
-                (session?.isConnectedToMikrotik == true) to logs
-            }.collect { (connected, logs) ->
+            ) { session, liveVlans, logs ->
+                Triple(session?.isConnectedToMikrotik == true, liveVlans, logs)
+            }.collect { (connected, liveVlans, logs) ->
                 _uiState.update { current ->
                     recalculate(
                         current.copy(
                             isConnectedToMikrotik = connected,
+                            liveVlanTraffics = liveVlans,
                             allLogs = logs
                         )
                     )
                 }
             }
         }
+
+        // Proactively pull fast live VLAN interface Tx/Rx counters when connected
+        refreshLiveVlanTrafficQuietly()
     }
 
     fun selectTab(tab: TopSalesTab) {
         _uiState.update { it.copy(selectedTab = tab) }
+        if (tab == TopSalesTab.VLAN_DATA_USAGE) {
+            refreshLiveVlanTrafficQuietly()
+        }
     }
 
     fun selectPreset(preset: TopSalesDatePreset) {
@@ -150,6 +161,22 @@ class TopSalesViewModel(
         _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
     }
 
+    private fun refreshLiveVlanTrafficQuietly() {
+        val session = LocalSessionHolder.activeSession.value ?: return
+        if (!session.hasConfiguredRouter || _uiState.value.isRefreshingVlans) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshingVlans = true) }
+            MikrotikSyncManager.fetchVlanInterfaceTraffics(session.toCredentials())
+                .onSuccess { traffics ->
+                    LocalSessionHolder.updateConnectionStatus(isConnected = true, errorMessage = null)
+                    if (traffics.isNotEmpty()) {
+                        LocalSessionHolder.updateLiveVlanTraffics(traffics)
+                    }
+                }
+            _uiState.update { it.copy(isRefreshingVlans = false) }
+        }
+    }
+
     fun syncFromMikrotik() {
         val session = LocalSessionHolder.activeSession.value
         if (session == null || !session.hasConfiguredRouter) {
@@ -159,6 +186,16 @@ class TopSalesViewModel(
         if (_uiState.value.isSyncing) return
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
+
+            // 1. Immediately update real VLAN interface Tx/Rx byte counters directly from MikroTik
+            MikrotikSyncManager.fetchVlanInterfaceTraffics(session.toCredentials())
+                .onSuccess { traffics ->
+                    if (traffics.isNotEmpty()) {
+                        LocalSessionHolder.updateLiveVlanTraffics(traffics)
+                    }
+                }
+
+            // 2. Refresh full User Manager sales & sessions
             val cards = repository.getAllCardsOnce()
             val packages = repository.getAllPackagesOnce()
             MikrotikSyncManager.fetchLiveReportsMetrics(
@@ -170,10 +207,11 @@ class TopSalesViewModel(
             ).onSuccess { metrics ->
                 LocalSessionHolder.updateConnectionStatus(isConnected = true, errorMessage = null)
                 LocalSessionHolder.updateLiveReportsMetrics(metrics)
+                val vlanCount = LocalSessionHolder.liveVlanTraffics.value.size
                 _uiState.update {
                     it.copy(
                         isSyncing = false,
-                        statusMessage = "تم تحديث بيانات الأكثر مبيعات واستهلاك الفيلانات (${metrics.allTimeSales.totalCards} كرت)."
+                        statusMessage = "تم تحديث المبيعات واستهلاك الفيلانات الحقيقي من الميكروتك ($vlanCount فيلان • ${metrics.allTimeSales.totalCards} كرت)."
                     )
                 }
             }.onFailure { err ->
@@ -201,7 +239,10 @@ class TopSalesViewModel(
         }
 
         val dailyGroups = TopSalesAnalytics.buildDailyTopPackages(scopedLogs)
-        val vlanResult = TopSalesAnalytics.buildVlanDataUsageRanking(scopedLogs)
+        val vlanResult = TopSalesAnalytics.buildVlanDataUsageRanking(
+            logs = scopedLogs,
+            liveVlanTraffics = state.liveVlanTraffics
+        )
 
         return state.copy(
             filteredLogsCount = scopedLogs.size,

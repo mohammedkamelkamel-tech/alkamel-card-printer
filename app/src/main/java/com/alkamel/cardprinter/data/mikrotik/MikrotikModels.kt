@@ -47,8 +47,26 @@ data class MikrotikPushCardProgress(
 )
 
 /**
+ * Real-time traffic counters read directly from a MikroTik RouterOS VLAN interface
+ * (/interface/vlan/print + /interface/print tx-byte & rx-byte).
+ */
+data class MikrotikVlanInterfaceTraffic(
+    val interfaceName: String,
+    val vlanId: String = "",
+    val displayLabel: String = interfaceName,
+    val parentInterface: String = "",
+    val txBytes: Long = 0L,
+    val rxBytes: Long = 0L,
+    val isRunning: Boolean = true,
+    val isDisabled: Boolean = false
+) {
+    val totalBytes: Long
+        get() = txBytes.coerceAtLeast(0L) + rxBytes.coerceAtLeast(0L)
+}
+
+/**
  * Live metrics aggregated directly from MikroTik User Manager sessions,
- * active connections, and payments (RouterOS v6 & v7) for Dashboard, Sales & Reports.
+ * active connections, VLAN interface counters, and payments (RouterOS v6 & v7) for Dashboard, Sales & Reports.
  */
 data class MikrotikLiveReportsMetrics(
     val todayDownloadBytes: Long = 0L,
@@ -58,6 +76,7 @@ data class MikrotikLiveReportsMetrics(
     val weeklySales: PeriodSalesSummary = PeriodSalesSummary(),
     val monthlySales: PeriodSalesSummary = PeriodSalesSummary(),
     val allTimeSales: PeriodSalesSummary = PeriodSalesSummary(),
+    val vlanInterfaceTraffics: List<MikrotikVlanInterfaceTraffic> = emptyList(),
     val sessionsScannedCount: Int = 0,
     val paymentsScannedCount: Int = 0,
     val sourceNote: String = "",

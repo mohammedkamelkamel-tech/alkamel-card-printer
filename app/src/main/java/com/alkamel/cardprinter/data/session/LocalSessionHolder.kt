@@ -5,6 +5,7 @@ import com.alkamel.cardprinter.data.mikrotik.MikrotikCredentials
 import com.alkamel.cardprinter.data.mikrotik.MikrotikLiveReportsMetrics
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSystemStatus
+import com.alkamel.cardprinter.data.mikrotik.MikrotikVlanInterfaceTraffic
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,9 +41,13 @@ object LocalSessionHolder {
     private val _liveReportsMetrics = MutableStateFlow<MikrotikLiveReportsMetrics?>(null)
     val liveReportsMetrics: StateFlow<MikrotikLiveReportsMetrics?> = _liveReportsMetrics.asStateFlow()
 
+    private val _liveVlanTraffics = MutableStateFlow<List<MikrotikVlanInterfaceTraffic>>(emptyList())
+    val liveVlanTraffics: StateFlow<List<MikrotikVlanInterfaceTraffic>> = _liveVlanTraffics.asStateFlow()
+
     fun setSession(session: ActiveSession) {
         MikrotikSyncManager.closeTelemetryConnection()
         _activeSession.value = session
+        _liveVlanTraffics.value = emptyList()
     }
 
     fun updateConnectionStatus(
@@ -64,6 +69,13 @@ object LocalSessionHolder {
 
     fun updateLiveReportsMetrics(metrics: MikrotikLiveReportsMetrics?) {
         _liveReportsMetrics.value = metrics
+        if (metrics != null && metrics.vlanInterfaceTraffics.isNotEmpty()) {
+            _liveVlanTraffics.value = metrics.vlanInterfaceTraffics
+        }
+    }
+
+    fun updateLiveVlanTraffics(traffics: List<MikrotikVlanInterfaceTraffic>) {
+        _liveVlanTraffics.value = traffics
     }
 
     fun markFastSessionPromptHandled() {
@@ -74,5 +86,6 @@ object LocalSessionHolder {
         MikrotikSyncManager.closeTelemetryConnection()
         _activeSession.value = null
         _liveReportsMetrics.value = null
+        _liveVlanTraffics.value = emptyList()
     }
 }
