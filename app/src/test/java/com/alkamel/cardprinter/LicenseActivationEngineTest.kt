@@ -88,6 +88,7 @@ class LicenseActivationEngineTest {
             timeZone = utcZone
         )
         assertTrue(looseResult is LicenseVerificationResult.Valid)
+        assertEquals(codeForA, (looseResult as LicenseVerificationResult.Valid).normalizedCode)
 
         // نفس الكود على جهاز مختلف يجب أن يفشل تماماً
         val wrongDeviceResult = LicenseActivationVerifier.verifyActivationCode(
@@ -122,6 +123,16 @@ class LicenseActivationEngineTest {
         assertTrue(beforeExpiry is LicenseVerificationResult.Valid)
         assertEquals(2L, (beforeExpiry as LicenseVerificationResult.Valid).daysRemaining)
         assertEquals("2026-12-10", beforeExpiry.expiryDateIso)
+
+        // قبول كود الاشتراك محدد المدة بدون شرطات وبأحرف صغيرة
+        val looseExpiring = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = "  ${code.replace("-", "").lowercase(Locale.US)}  ",
+            currentDeviceId = deviceA,
+            currentDateMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(looseExpiring is LicenseVerificationResult.Valid)
+        assertEquals(code, (looseExpiring as LicenseVerificationResult.Valid).normalizedCode)
 
         // في يوم الانتهاء نفسه (آخر يوم سارٍ)
         val onExpiryDay = LicenseActivationVerifier.verifyActivationCode(

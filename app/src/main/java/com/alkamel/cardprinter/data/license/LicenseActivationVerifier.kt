@@ -449,10 +449,14 @@ object LicenseActivationVerifier {
             .uppercase(Locale.US)
             .replace("\u2013", "-")
             .replace("\u2014", "-")
-            .replace(" ", "")
+            .replace(Regex("\\s+"), "")
 
         val parts = normalized.split("-").filter { it.isNotEmpty() }
-        if (parts.isEmpty() || parts[0] != CODE_PREFIX) return null
+        if (parts.isEmpty()) return null
+        if (parts.size == 1) {
+            return parseCompactUnsegmentedCode(parts[0])
+        }
+        if (parts[0] != CODE_PREFIX) return null
 
         return when {
             // الصيغة القياسية لمدى الحياة: ALK-LT-XXXX-XXXX-XXXX
@@ -495,8 +499,6 @@ object LicenseActivationVerifier {
                 )
             }
 
-            // قبول الصيغة بدون شرطات إذا نسخها المستخدم متصلة (مثل ALKLTXXXXXXXXXXXX أو ALKEX20261231XXXXXXXXXXXX)
-            parts.size == 1 -> parseCompactUnsegmentedCode(parts[0])
             else -> null
         }
     }
