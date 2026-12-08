@@ -4,6 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
+import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -24,11 +26,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -51,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -85,13 +86,11 @@ import java.util.Locale
 private val MapAccentSky = Color(0xFF38BDF8)
 private val MapSuccessGreen = Color(0xFF22C55E)
 private val MapWarningOrange = Color(0xFFF59E0B)
-private val MapPinRed = Color(0xFFEF4444)
 
 private class MapPickerJsBridge(
     private val mainHandler: Handler,
     private val onCenterChanged: (Double, Double, Int) -> Unit,
-    private val onReady: () -> Unit,
-    private val onError: (String) -> Unit
+    private val onReady: () -> Unit
 ) {
     @JavascriptInterface
     fun onMapCenterChanged(lat: Double, lng: Double, zoom: Int) {
@@ -106,24 +105,20 @@ private class MapPickerJsBridge(
     fun onMapReady() {
         mainHandler.post { onReady() }
     }
-
-    @JavascriptInterface
-    fun onMapError(reason: String) {
-        mainHandler.post { onError(reason) }
-    }
 }
 
 /**
- * Full-screen interactive Map Picker dialog using WebView + Leaflet (OpenStreetMap & Satellite).
- * Allows dragging/zooming the map with a fixed precision center pin, centering on GPS on demand,
- * and returning confirmed Latitude/Longitude coordinates to Add/Edit Network Device dialogs.
+ * Full-screen interactive Map Picker dialog using WebView + Leaflet (with built-in Slippy Tile fallback).
+ * Supports real Satellite (Esri World Imagery) and Street (OpenStreetMap) tiles, smooth touch dragging
+ * with parent touch-interception disabled, pinch-to-zoom, tap-to-place, and direct pin dragging.
  */
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 fun InteractiveMapPickerDialog(
     initialLatitude: Double?,
     initialLongitude: Double?,
     deviceTitle: String,
+    autoCenterOnGpsIfNoPreset: Boolean = true,
     onDismiss: () -> Unit,
     onConfirmLocation: (Double, Double) -> Unit
 ) {
@@ -140,15 +135,14 @@ fun InteractiveMapPickerDialog(
     var currentZoom by remember(initialViewport) { mutableIntStateOf(initialViewport.zoom) }
     var activeLayer by remember { mutableStateOf(MapLayerStyle.SATELLITE) }
     var isMapLoading by remember { mutableStateOf(true) }
-    var mapLoadError by remember { mutableStateOf(false) }
 
     var isLocatingGps by remember { mutableStateOf(false) }
     var statusBannerText by remember {
         mutableStateOf(
             if (initialViewport.hasPresetLocation) {
-                "تم التمركز على الإحداثيات المحفوظة — حرّك الخريطة للتعديل اليدوي الدقيق"
+                "تم التمركز على إحداثيات الجهاز المحفوظة — اسحب الخريطة أو الدبوس للتعديل الدقيق"
             } else {
-                "حرّك الخريطة أو اضغط «موقعي الحالي (GPS)» ثم اضبط الدبوس بدقة"
+                "اسحب الخريطة أو انقر على أي نقطة أو حرّك الدبوس مباشرة لتحديد موقع الجهاز بدقة"
             }
         )
     }
@@ -181,7 +175,7 @@ fun InteractiveMapPickerDialog(
             isLocatingGps = true
             statusBannerIsWarning = false
             showEnableGpsAction = false
-            statusBannerText = "جارٍ تحديد موقعك الحالي عبر GPS..."
+            statusBannerText = "جارٍ التقاط موقعك الحالي عبر GPS للتمركز عليه..."
 
             when (val result = DeviceGpsHelper.fetchCurrentGpsLocation(context)) {
                 is GpsCaptureResult.Success -> {
@@ -203,19 +197,19 @@ fun InteractiveMapPickerDialog(
                         statusBannerIsWarning = false
                         showEnableGpsAction = false
                         statusBannerText = result.accuracyMeters?.let { acc ->
-                            "تم الانتقال لموقعك الحالي (دقة ±${acc.toInt()} متر) — يمكنك الضبط اليدوي الآن"
-                        } ?: "تم الانتقال لموقعك الحالي — يمكنك تحريك الخريطة للضبط اليدوي الدقيق"
+                            "تم التمركز على موقعك الحالي (دقة ±${acc.toInt()} متر) — يمكنك تحريك الدبوس أو الخريطة للضبط الدقيق"
+                        } ?: "تم التمركز على موقعك الحالي — يمكنك تحريك الخريطة أو الدبوس للضبط الدقيق"
                     }
                 }
                 GpsCaptureResult.GpsDisabled -> {
                     statusBannerIsWarning = true
                     showEnableGpsAction = true
-                    statusBannerText = "خدمة GPS مغلقة حالياً. فعّل الموقع أو حرّك الخريطة يدوياً لتحديد الجهاز."
+                    statusBannerText = "خدمة GPS مغلقة حالياً. فعّل GPS أو حرّك الخريطة يدوياً لتحديد موقع الجهاز."
                 }
                 GpsCaptureResult.PermissionRequired -> {
                     statusBannerIsWarning = true
                     showEnableGpsAction = false
-                    statusBannerText = "يلزم منح صلاحية الموقع لاستخدام «موقعي الحالي (GPS)»."
+                    statusBannerText = "صلاحية الموقع غير ممنوحة. يمكنك سحب الخريطة يدوياً وتحديد موقع الجهاز بدقة."
                 }
                 is GpsCaptureResult.Error -> {
                     statusBannerIsWarning = true
@@ -237,7 +231,17 @@ fun InteractiveMapPickerDialog(
         } else {
             statusBannerIsWarning = true
             showEnableGpsAction = false
-            statusBannerText = "تم رفض صلاحية الموقع. يمكنك تحريك الخريطة يدوياً وتأكيد الموقع بدقة."
+            statusBannerText = "تم رفض صلاحية الموقع. يمكنك سحب الخريطة أو الدبوس يدوياً وتأكيد الموقع."
+        }
+    }
+
+    // Automatically center on current GPS location after permission approval when adding a new device
+    LaunchedEffect(initialViewport.hasPresetLocation, autoCenterOnGpsIfNoPreset) {
+        if (!initialViewport.hasPresetLocation &&
+            autoCenterOnGpsIfNoPreset &&
+            DeviceGpsHelper.hasLocationPermission(context)
+        ) {
+            triggerMoveToCurrentGps()
         }
     }
 
@@ -327,9 +331,9 @@ fun InteractiveMapPickerDialog(
                                     )
                                     Text(
                                         text = if (deviceTitle.isNotBlank()) {
-                                            "الجهاز: $deviceTitle • حرّك الخريطة لوضع الدبوس بدقة"
+                                            "الجهاز: $deviceTitle • اسحب الخريطة أو الدبوس"
                                         } else {
-                                            "حرّك الخريطة أو انقر عليها لوضع الدبوس على موقع الجهاز بدقة"
+                                            "اسحب الخريطة أو انقر عليها أو حرّك الدبوس بدقة"
                                         },
                                         color = MapAccentSky.copy(alpha = 0.9f),
                                         fontSize = 11.sp,
@@ -355,7 +359,7 @@ fun InteractiveMapPickerDialog(
                             }
                         }
 
-                        // Layer Switcher Row (Satellite vs OpenStreetMap) + Zoom Level Indicator
+                        // Layer Switcher Row (Satellite vs OpenStreetMap) + Zoom Indicator
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -411,29 +415,56 @@ fun InteractiveMapPickerDialog(
                     }
                 }
 
-                // Interactive Leaflet WebView + Precision Center Pin + Floating Zoom/GPS Controls
+                // Interactive Real Map WebView + Floating Zoom & GPS Controls
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .background(Color(0xFF0E1729))
+                        .background(Color(0xFF1B263B))
                 ) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             WebView(ctx).apply {
-                                setBackgroundColor(android.graphics.Color.parseColor("#0E1729"))
+                                setBackgroundColor(android.graphics.Color.parseColor("#1B263B"))
+                                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                                overScrollMode = View.OVER_SCROLL_NEVER
+                                isFocusable = true
+                                isFocusableInTouchMode = true
+                                isClickable = true
+
                                 settings.apply {
                                     javaScriptEnabled = true
                                     domStorageEnabled = true
+                                    databaseEnabled = true
+                                    allowContentAccess = true
+                                    loadsImagesAutomatically = true
+                                    blockNetworkImage = false
+                                    blockNetworkLoads = false
                                     cacheMode = WebSettings.LOAD_DEFAULT
                                     useWideViewPort = true
                                     loadWithOverviewMode = true
                                     setSupportZoom(true)
                                     builtInZoomControls = false
                                     displayZoomControls = false
-                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                                     userAgentString = "${userAgentString.orEmpty()} AlkamelCardPrinter/1.0"
+                                }
+
+                                // Prevent parent Dialog / Compose containers from intercepting drag & pinch gestures
+                                setOnTouchListener { view, event ->
+                                    when (event.actionMasked) {
+                                        MotionEvent.ACTION_DOWN,
+                                        MotionEvent.ACTION_MOVE,
+                                        MotionEvent.ACTION_POINTER_DOWN -> {
+                                            view.parent?.requestDisallowInterceptTouchEvent(true)
+                                        }
+                                        MotionEvent.ACTION_UP,
+                                        MotionEvent.ACTION_CANCEL -> {
+                                            view.parent?.requestDisallowInterceptTouchEvent(false)
+                                        }
+                                    }
+                                    false
                                 }
 
                                 val bridge = MapPickerJsBridge(
@@ -445,13 +476,6 @@ fun InteractiveMapPickerDialog(
                                     },
                                     onReady = {
                                         isMapLoading = false
-                                        mapLoadError = false
-                                    },
-                                    onError = {
-                                        isMapLoading = false
-                                        mapLoadError = true
-                                        statusBannerIsWarning = true
-                                        statusBannerText = "تعذر تحميل الخريطة — تأكد من الاتصال بالإنترنت أو استخدم زر «موقعي الحالي (GPS)»."
                                     }
                                 )
                                 addJavascriptInterface(bridge, DeviceMapPickerHtmlBuilder.BRIDGE_NAME)
@@ -462,8 +486,8 @@ fun InteractiveMapPickerDialog(
                                         view: WebView?,
                                         request: WebResourceRequest?
                                     ): Boolean {
-                                        // Keep user inside the embedded map view
-                                        return true
+                                        // Keep main frame inside the embedded map view
+                                        return request?.isForMainFrame == true
                                     }
                                 }
 
@@ -478,43 +502,6 @@ fun InteractiveMapPickerDialog(
                             }
                         }
                     )
-
-                    // Fixed Center Precision Crosshair + Pin Overlay (does not consume touches)
-                    if (!mapLoadError) {
-                        Box(
-                            modifier = Modifier.align(Alignment.Center),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            // Subtle precision crosshair target ring directly at center coordinate
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(MapPinRed.copy(alpha = 0.14f))
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White)
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(4.dp)
-                                    .clip(CircleShape)
-                                    .background(MapPinRed)
-                            )
-                            // Pin icon positioned so its bottom tip sits precisely on the center dot
-                            Icon(
-                                imageVector = Icons.Rounded.LocationOn,
-                                contentDescription = "مؤشر الموقع المختار",
-                                tint = MapPinRed,
-                                modifier = Modifier
-                                    .offset(y = (-20).dp)
-                                    .size(42.dp)
-                            )
-                        }
-                    }
 
                     // Initial Map Loading Indicator
                     if (isMapLoading) {
@@ -662,7 +649,6 @@ fun InteractiveMapPickerDialog(
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // Status / Hint Banner
                         val bannerColor = if (statusBannerIsWarning) MapWarningOrange else MapAccentSky
                         Surface(
                             shape = RoundedCornerShape(10.dp),

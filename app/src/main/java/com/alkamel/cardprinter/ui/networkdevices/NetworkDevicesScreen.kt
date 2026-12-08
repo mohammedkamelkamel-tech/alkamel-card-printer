@@ -1445,53 +1445,11 @@ private fun NetworkDeviceEditorDialog(
     var typeMenuExpanded by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
 
-    var isFetchingGps by remember { mutableStateOf(false) }
     var gpsStatusMessage by remember { mutableStateOf<String?>(null) }
     var gpsStatusIsError by remember { mutableStateOf(false) }
-    var showOpenGpsSettingsAction by remember { mutableStateOf(false) }
     var showMapPickerDialog by remember { mutableStateOf(false) }
 
     val editorContext = LocalContext.current
-    val editorScope = rememberCoroutineScope()
-
-    fun triggerGpsCapture() {
-        if (isFetchingGps) return
-        editorScope.launch {
-            isFetchingGps = true
-            gpsStatusMessage = "جارٍ التقاط موقع GPS الحالي..."
-            gpsStatusIsError = false
-            showOpenGpsSettingsAction = false
-            localError = null
-
-            when (val result = DeviceGpsHelper.fetchCurrentGpsLocation(editorContext)) {
-                is GpsCaptureResult.Success -> {
-                    latitudeText = DeviceGpsHelper.formatCoordinate(result.latitude)
-                    longitudeText = DeviceGpsHelper.formatCoordinate(result.longitude)
-                    gpsStatusIsError = false
-                    showOpenGpsSettingsAction = false
-                    gpsStatusMessage = result.accuracyMeters?.let { acc ->
-                        "تم تحديد الموقع بنجاح (دقة التقاط ±${acc.toInt()} متر)"
-                    } ?: "تم تحديد موقع GPS بنجاح"
-                }
-                GpsCaptureResult.GpsDisabled -> {
-                    gpsStatusIsError = true
-                    showOpenGpsSettingsAction = true
-                    gpsStatusMessage = "خدمة الموقع (GPS) مغلقة حالياً. فعّل GPS ثم أعد المحاولة أو أدخل الإحداثيات يدوياً."
-                }
-                GpsCaptureResult.PermissionRequired -> {
-                    gpsStatusIsError = true
-                    showOpenGpsSettingsAction = false
-                    gpsStatusMessage = "يلزم منح صلاحية الموقع لالتقاط الإحداثيات تلقائياً، أو يمكنك إدخالها يدوياً."
-                }
-                is GpsCaptureResult.Error -> {
-                    gpsStatusIsError = true
-                    showOpenGpsSettingsAction = false
-                    gpsStatusMessage = result.message
-                }
-            }
-            isFetchingGps = false
-        }
-    }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -1499,11 +1457,13 @@ private fun NetworkDeviceEditorDialog(
         val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) {
-            triggerGpsCapture()
+            gpsStatusIsError = false
+            gpsStatusMessage = null
+            showMapPickerDialog = true
         } else {
             gpsStatusIsError = true
-            showOpenGpsSettingsAction = false
-            gpsStatusMessage = "تم رفض صلاحية الموقع. يمكنك إدخال خط العرض وخط الطول يدوياً في أي وقت."
+            gpsStatusMessage =
+                "يلزم الموافقة على صلاحية الموقع (GPS) أولاً لفتح الخريطة والتمركز على موقعك، أو يمكنك إدخال الإحداثيات يدوياً."
         }
     }
 
@@ -2007,7 +1967,7 @@ private fun NetworkDeviceEditorDialog(
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
                                             Text(
-                                                text = "اختر موقع الجهاز بدقة من الخريطة، أو التقط GPS، أو أدخل الإحداثيات يدوياً",
+                                                text = "اضغط «فتح الخريطة لتحديد الموقع» أو أدخل الإحداثيات يدوياً",
                                                 fontSize = 11.sp,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -2020,7 +1980,7 @@ private fun NetworkDeviceEditorDialog(
                                             latitudeText = ""
                                             longitudeText = ""
                                             gpsStatusMessage = null
-                                            showOpenGpsSettingsAction = false
+                                            gpsStatusIsError = false
                                             localError = null
                                         },
                                         modifier = Modifier.size(30.dp)
@@ -2072,7 +2032,18 @@ private fun NetworkDeviceEditorDialog(
                             Button(
                                 onClick = {
                                     localError = null
-                                    showMapPickerDialog = true
+                                    if (DeviceGpsHelper.hasLocationPermission(editorContext)) {
+                                        gpsStatusIsError = false
+                                        gpsStatusMessage = null
+                                        showMapPickerDialog = true
+                                    } else {
+                                        locationPermissionLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                                Manifest.permission.ACCESS_COARSE_LOCATION
+                                            )
+                                        )
+                                    }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
@@ -2096,124 +2067,21 @@ private fun NetworkDeviceEditorDialog(
                                 )
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        if (DeviceGpsHelper.hasLocationPermission(editorContext)) {
-                                            triggerGpsCapture()
-                                        } else {
-                                            locationPermissionLauncher.launch(
-                                                arrayOf(
-                                                    Manifest.permission.ACCESS_FINE_LOCATION,
-                                                    Manifest.permission.ACCESS_COARSE_LOCATION
-                                                )
-                                            )
-                                        }
-                                    },
-                                    enabled = !isFetchingGps,
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, SkyFabBlue.copy(alpha = 0.65f))
-                                ) {
-                                    if (isFetchingGps) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(15.dp),
-                                            strokeWidth = 2.dp,
-                                            color = SkyFabBlue
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.MyLocation,
-                                            contentDescription = null,
-                                            tint = SkyFabBlue,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = if (isFetchingGps) "جارٍ التقاط GPS..." else "تحديد موقع GPS",
-                                        color = SkyFabBlue,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                        maxLines = 1
-                                    )
-                                }
-
-                                if (parsedCoordinates is CoordinateParseResult.Valid) {
-                                    Button(
-                                        onClick = {
-                                            val opened = DeviceGpsHelper.openCoordinatesInMaps(
-                                                context = editorContext,
-                                                latitude = parsedCoordinates.latitude,
-                                                longitude = parsedCoordinates.longitude,
-                                                label = name.ifBlank { ipAddress.ifBlank { "جهاز شبكة" } }
-                                            )
-                                            if (!opened) {
-                                                gpsStatusIsError = true
-                                                gpsStatusMessage = "تعذر العثور على تطبيق خرائط على هذا الجهاز"
-                                            }
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = StatusOnlineGreen,
-                                            contentColor = Color.White
-                                        )
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Map,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(5.dp))
-                                        Text(
-                                            text = "فتح في الخرائط",
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
-
                             if (!gpsStatusMessage.isNullOrBlank()) {
                                 val msgColor = if (gpsStatusIsError) StatusSlowOrange else StatusOnlineGreen
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = msgColor.copy(alpha = 0.12f)
                                 ) {
-                                    Row(
+                                    Text(
+                                        text = gpsStatusMessage.orEmpty(),
+                                        color = msgColor,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text(
-                                            text = gpsStatusMessage.orEmpty(),
-                                            color = msgColor,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (showOpenGpsSettingsAction) {
-                                            TextButton(
-                                                onClick = { DeviceGpsHelper.openLocationSettings(editorContext) },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                            ) {
-                                                Text(
-                                                    text = "تفعيل GPS",
-                                                    color = SkyFabBlue,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                        }
-                                    }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
                                 }
                             }
                         }
@@ -2493,12 +2361,12 @@ private fun NetworkDeviceEditorDialog(
             initialLatitude = currentValid?.latitude ?: existingDevice?.latitude,
             initialLongitude = currentValid?.longitude ?: existingDevice?.longitude,
             deviceTitle = name.trim().ifBlank { ipAddress.trim() },
+            autoCenterOnGpsIfNoPreset = true,
             onDismiss = { showMapPickerDialog = false },
             onConfirmLocation = { lat, lng ->
                 latitudeText = DeviceGpsHelper.formatCoordinate(lat)
                 longitudeText = DeviceGpsHelper.formatCoordinate(lng)
                 gpsStatusIsError = false
-                showOpenGpsSettingsAction = false
                 localError = null
                 gpsStatusMessage =
                     "تم تحديد الموقع من الخريطة بنجاح (${DeviceGpsHelper.formatCoordinateSummary(lat, lng)})"

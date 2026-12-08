@@ -385,7 +385,7 @@ class NetworkDeviceMonitorTest {
         assertEquals(15.369446, sanitized!!.first, 0.000001)
         assertEquals(44.191006, sanitized.second, 0.000001)
 
-        // 4. Generated Leaflet HTML uses strictly HTTPS URLs (OSM + Esri Satellite + Leaflet CDN fallback)
+        // 4. Generated Leaflet HTML uses strictly HTTPS URLs (OSM + Carto/Esri fallback + Esri Satellite + multi-CDN Leaflet + built-in fallback)
         val html = DeviceMapPickerHtmlBuilder.buildLeafletMapHtml(
             initialLatitude = presetViewport.latitude,
             initialLongitude = presetViewport.longitude,
@@ -393,15 +393,20 @@ class NetworkDeviceMonitorTest {
             initialLayer = MapLayerStyle.SATELLITE
         )
         assertFalse("Map HTML must not contain cleartext http:// URLs", html.contains("http://"))
-        assertTrue(html.contains("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"))
         assertTrue(html.contains("https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"))
+        assertTrue(html.contains("https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"))
+        assertTrue(html.contains("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"))
         assertTrue(html.contains("https://tile.openstreetmap.org/{z}/{x}/{y}.png"))
+        assertTrue(html.contains("https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png"))
         assertTrue(html.contains("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"))
+        assertTrue(html.contains("draggable: true"))
+        assertTrue(html.contains("initFallbackTileEngine"))
         assertTrue(html.contains("AndroidMapBridge"))
         assertTrue(html.contains("onMapCenterChanged"))
         assertTrue(html.contains("window.moveToLocation"))
         assertTrue(html.contains("window.setMapLayer"))
-        assertTrue(html.contains("center: [15.354789, 44.206613]"))
-        assertTrue(html.contains("zoom: 17"))
+        assertTrue(html.contains("var INITIAL_LAT = 15.354789;"))
+        assertTrue(html.contains("var INITIAL_LNG = 44.206613;"))
+        assertTrue(html.contains("var INITIAL_ZOOM = 17;"))
     }
 }
