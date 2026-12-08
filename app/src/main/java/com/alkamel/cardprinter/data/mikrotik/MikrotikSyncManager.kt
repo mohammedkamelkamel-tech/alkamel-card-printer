@@ -1596,11 +1596,12 @@ object MikrotikSyncManager {
             if (normTargetFrom != null) add(normTargetFrom)
             if (normTargetTo != null) add(normTargetTo)
             if (normTargetFrom != null && normTargetTo != null && normTargetFrom < normTargetTo) {
-                var cursor = normTargetFrom
+                var cursor: String = normTargetFrom
+                val rangeEnd: String = normTargetTo
                 var step = 0
                 while (step < 7) {
                     val nextDay = computeOffsetDateKey(cursor, 1) ?: break
-                    if (nextDay >= normTargetTo) break
+                    if (nextDay >= rangeEnd) break
                     add(nextDay)
                     cursor = nextDay
                     step++
