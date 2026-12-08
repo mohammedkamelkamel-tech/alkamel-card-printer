@@ -2,6 +2,8 @@ package com.alkamel.cardprinter.ui.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.alkamel.cardprinter.data.license.LicenseManager
+import com.alkamel.cardprinter.data.license.LocalLicenseStatus
 import com.alkamel.cardprinter.data.preferences.AppPreferencesManager
 import com.alkamel.cardprinter.data.preferences.AppSettingsState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,6 +14,9 @@ import kotlinx.coroutines.launch
 
 data class AppSettingsUiState(
     val settings: AppSettingsState = AppSettingsState(),
+    val deviceId: String = "",
+    val licenseStatus: LocalLicenseStatus = LocalLicenseStatus.NotActivated,
+    val showSubscriptionDialog: Boolean = false,
     val newPasswordInput: String = "",
     val confirmPasswordInput: String = "",
     val statusMessage: String? = null,
@@ -19,10 +24,16 @@ data class AppSettingsUiState(
 )
 
 class AppSettingsViewModel(
-    private val preferencesManager: AppPreferencesManager
+    private val preferencesManager: AppPreferencesManager,
+    private val licenseManager: LicenseManager
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(AppSettingsUiState())
+    private val _uiState = MutableStateFlow(
+        AppSettingsUiState(
+            deviceId = licenseManager.getDeviceId(),
+            licenseStatus = licenseManager.checkLicenseStatus()
+        )
+    )
     val uiState: StateFlow<AppSettingsUiState> = _uiState.asStateFlow()
 
     init {
@@ -31,6 +42,28 @@ class AppSettingsViewModel(
                 _uiState.update { it.copy(settings = s) }
             }
         }
+    }
+
+    fun refreshLicenseInfo() {
+        _uiState.update {
+            it.copy(
+                deviceId = licenseManager.getDeviceId(),
+                licenseStatus = licenseManager.checkLicenseStatus()
+            )
+        }
+    }
+
+    fun openSubscriptionDialog() {
+        refreshLicenseInfo()
+        _uiState.update { it.copy(showSubscriptionDialog = true) }
+    }
+
+    fun dismissSubscriptionDialog() {
+        _uiState.update { it.copy(showSubscriptionDialog = false) }
+    }
+
+    fun onDeviceIdCopied() {
+        _uiState.update { it.copy(statusMessage = "تم نسخ معرّف الجهاز بنجاح.") }
     }
 
     fun onToggleCutGuides(enabled: Boolean) {

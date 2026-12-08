@@ -3,6 +3,7 @@ package com.alkamel.cardprinter.ui.navigation
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.alkamel.cardprinter.AlkamelCardPrinterApplication
+import com.alkamel.cardprinter.ui.activation.ActivationViewModel
 import com.alkamel.cardprinter.ui.cards.UserManagerCardsViewModel
 import com.alkamel.cardprinter.ui.dashboard.DashboardViewModel
 import com.alkamel.cardprinter.ui.designer.CardDesignerViewModel
@@ -23,6 +24,8 @@ class AlkamelViewModelFactory(
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         return when {
+            modelClass.isAssignableFrom(ActivationViewModel::class.java) ->
+                ActivationViewModel(app.licenseManager) as T
             modelClass.isAssignableFrom(LoginViewModel::class.java) ->
                 LoginViewModel(app.repository) as T
             modelClass.isAssignableFrom(DashboardViewModel::class.java) ->
@@ -46,7 +49,7 @@ class AlkamelViewModelFactory(
             modelClass.isAssignableFrom(PrintPreviewViewModel::class.java) ->
                 PrintPreviewViewModel(app.repository, app.preferencesManager) as T
             modelClass.isAssignableFrom(AppSettingsViewModel::class.java) ->
-                AppSettingsViewModel(app.preferencesManager) as T
+                AppSettingsViewModel(app.preferencesManager, app.licenseManager) as T
             else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
         }
     }

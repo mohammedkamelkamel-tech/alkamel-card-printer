@@ -19,7 +19,7 @@ data class LoginUiState(
     val networkName: String = "",
     val hostAddress: String = "",
     val port: String = "8728",
-    val username: String = "admin",
+    val username: String = "",
     val password: String = "",
     val selectedLoadType: NetworkLoadType = NetworkLoadType.LOAD_USER_MANAGER,
     val savedNetworks: List<SavedNetworkEntity> = emptyList(),
@@ -104,7 +104,11 @@ class LoginViewModel(
         }
         val name = state.networkName.trim().ifBlank { "شبكة ($host)" }
         val parsedPort = state.port.toIntOrNull()?.coerceIn(1, 65535) ?: 8728
-        val user = state.username.trim().ifBlank { "admin" }
+        val user = state.username.trim()
+        if (user.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "يرجى إدخال اسم المستخدم للمايكروتيك أولاً.") }
+            return
+        }
 
         viewModelScope.launch {
             val existing = state.savedNetworks.firstOrNull {

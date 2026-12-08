@@ -6,12 +6,6 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      build_release:
-        description: 'بناء نسخة Release المضغوطة (R8) بالإضافة إلى Debug APK'
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
@@ -23,7 +17,7 @@ concurrency:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -49,11 +43,17 @@ jobs:
           gradle-version: '8.9'
           cache-read-only: false
 
-      - name: Run Unit & RouterOS Protocol Tests
+      - name: Run Unit, License & RouterOS Protocol Tests
         shell: bash
         run: |
           gradle :app:testDebugUnitTest --no-daemon --stacktrace --console=plain --max-workers=2 || \
           gradle :app:testDebugUnitTest --no-daemon --stacktrace --console=plain --max-workers=2 --refresh-dependencies
+
+      - name: Build Minified Release APK (R8 + Resource Shrinking)
+        shell: bash
+        run: |
+          gradle :app:assembleRelease --no-daemon --stacktrace --console=plain --max-workers=2 || \
+          gradle :app:assembleRelease --no-daemon --stacktrace --console=plain --max-workers=2 --refresh-dependencies
 
       - name: Build Debug APK
         shell: bash
@@ -61,14 +61,16 @@ jobs:
           gradle :app:assembleDebug --no-daemon --stacktrace --console=plain --max-workers=2 || \
           gradle :app:assembleDebug --no-daemon --stacktrace --console=plain --max-workers=2 --refresh-dependencies
 
-      - name: Prepare Debug APK for Release
+      - name: Prepare Release & Debug APKs
         shell: bash
         run: |
-          APK_FILE=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
-          cp "$APK_FILE" alkamel-card-printer-debug.apk
-          ls -lh alkamel-card-printer-debug.apk
+          RELEASE_APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          DEBUG_APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          cp "$RELEASE_APK" alkamel-card-printer-release.apk
+          cp "$DEBUG_APK" alkamel-card-printer-debug.apk
+          ls -lh alkamel-card-printer-release.apk alkamel-card-printer-debug.apk
 
-      - name: Publish Debug APK to GitHub Releases
+      - name: Publish APKs to GitHub Releases
         if: ${{ github.event_name != 'pull_request' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -76,16 +78,25 @@ jobs:
         run: |
           TAG="latest-apk"
           TITLE="الكامل-طباعة الكروت - APK (Build #${GITHUB_RUN_NUMBER})"
-          NOTES="تم بناء تطبيق الكامل-طباعة الكروت بنجاح من الفرع ${GITHUB_REF_NAME} (Commit: ${GITHUB_SHA::7}). قم بتحميل ملف alkamel-card-printer-debug.apk وتثبيته مباشرة على الهاتف."
+          NOTES="تم بناء النسخة النهائية المضغوطة والمحمية (R8 Release) ونسخة Debug لتطبيق الكامل-طباعة الكروت من الفرع ${GITHUB_REF_NAME} (Commit: ${GITHUB_SHA::7}). يُنصح بتثبيت ملف alkamel-card-printer-release.apk للنسخة النهائية المخصصة للبيع."
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" alkamel-card-printer-debug.apk --clobber
+            gh release upload "$TAG" alkamel-card-printer-release.apk alkamel-card-printer-debug.apk --clobber
             gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
           else
-            gh release create "$TAG" alkamel-card-printer-debug.apk \
+            gh release create "$TAG" alkamel-card-printer-release.apk alkamel-card-printer-debug.apk \
               --target "$GITHUB_SHA" \
               --title "$TITLE" \
               --notes "$NOTES"
           fi
+
+      - name: Upload Release APK to Artifacts (Best Effort)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: alkamel-card-printer-release-apk
+          path: alkamel-card-printer-release.apk
+          if-no-files-found: warn
+          retention-days: 1
 
       - name: Upload Debug APK to Artifacts (Best Effort)
         continue-on-error: true
@@ -93,32 +104,5 @@ jobs:
         with:
           name: alkamel-card-printer-debug-apk
           path: alkamel-card-printer-debug.apk
-          if-no-files-found: warn
-          retention-days: 1
-
-      - name: Build Release Unsigned APK (Optional)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
-        shell: bash
-        run: |
-          gradle :app:assembleRelease --no-daemon --stacktrace --console=plain --max-workers=2 || \
-          gradle :app:assembleRelease --no-daemon --stacktrace --console=plain --max-workers=2 --refresh-dependencies
-
-      - name: Publish Release APK to GitHub Releases (Optional)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          RELEASE_APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          cp "$RELEASE_APK" alkamel-card-printer-release-unsigned.apk
-          gh release upload "latest-apk" alkamel-card-printer-release-unsigned.apk --clobber
-
-      - name: Upload Release APK to Artifacts (Optional, Best Effort)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: alkamel-card-printer-release-apk
-          path: alkamel-card-printer-release-unsigned.apk
           if-no-files-found: warn
           retention-days: 1

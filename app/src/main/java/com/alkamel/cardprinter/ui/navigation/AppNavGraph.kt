@@ -1,6 +1,8 @@
 package com.alkamel.cardprinter.ui.navigation
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -8,12 +10,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.alkamel.cardprinter.AlkamelCardPrinterApplication
+import com.alkamel.cardprinter.data.license.LocalLicenseStatus
 import com.alkamel.cardprinter.data.preferences.AppSettingsState
+import com.alkamel.cardprinter.ui.activation.ActivationScreen
+import com.alkamel.cardprinter.ui.activation.ActivationViewModel
 import com.alkamel.cardprinter.ui.cards.UserManagerCardsScreen
 import com.alkamel.cardprinter.ui.cards.UserManagerCardsViewModel
 import com.alkamel.cardprinter.ui.dashboard.DashboardScreen
@@ -50,8 +59,38 @@ fun AppNavGraph() {
 
     val settings by app.preferencesManager.settingsFlow.collectAsState(initial = AppSettingsState())
     var isUnlocked by rememberSaveable { mutableStateOf(false) }
+    var licenseStatus by remember { mutableStateOf(app.licenseManager.checkLicenseStatus()) }
+    val currentBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = currentBackStackEntry?.destination?.route
 
-    if (settings.appLockEnabled && !isUnlocked) {
+    // إعادة التحقق المحلي من صلاحية الاشتراك في كل مرة يعود فيها التطبيق للواجهة
+    DisposableEffect(context, app) {
+        val lifecycleOwner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                licenseStatus = app.licenseManager.checkLicenseStatus()
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+        }
+    }
+
+    // قفل تلقائي وإرجاع المستخدم إلى شاشة التفعيل فور انتهاء صلاحية الاشتراك
+    LaunchedEffect(licenseStatus, currentRoute) {
+        val isRestrictedRoute = currentRoute != null &&
+            currentRoute != AppRoutes.SPLASH &&
+            currentRoute != AppRoutes.ACTIVATION
+        if (licenseStatus !is LocalLicenseStatus.Active && isRestrictedRoute) {
+            navController.navigate(AppRoutes.ACTIVATION) {
+                popUpTo(0) { inclusive = true }
+                launchSingleTop = true
+            }
+        }
+    }
+
+    if (settings.appLockEnabled && !isUnlocked && licenseStatus is LocalLicenseStatus.Active) {
         AppLockScreen(
             preferencesManager = app.preferencesManager,
             biometricEnabled = settings.biometricEnabled,
@@ -67,9 +106,43 @@ fun AppNavGraph() {
         composable(AppRoutes.SPLASH) {
             SplashScreen(
                 onSplashFinished = {
-                    navController.navigate(AppRoutes.LOGIN) {
+                    val freshStatus = app.licenseManager.checkLicenseStatus()
+                    licenseStatus = freshStatus
+                    val targetRoute = if (freshStatus is LocalLicenseStatus.Active) {
+                        AppRoutes.LOGIN
+                    } else {
+                        AppRoutes.ACTIVATION
+                    }
+                    navController.navigate(targetRoute) {
                         popUpTo(AppRoutes.SPLASH) { inclusive = true }
                     }
+                }
+            )
+        }
+
+        composable(AppRoutes.ACTIVATION) {
+            val vm: ActivationViewModel = viewModel(factory = factory)
+            ActivationScreen(
+                viewModel = vm,
+                canNavigateBack = false,
+                onActivated = {
+                    licenseStatus = app.licenseManager.checkLicenseStatus()
+                    navController.navigate(AppRoutes.LOGIN) {
+                        popUpTo(AppRoutes.ACTIVATION) { inclusive = true }
+                    }
+                }
+            )
+        }
+
+        composable(AppRoutes.ACTIVATION_MANAGE) {
+            val vm: ActivationViewModel = viewModel(factory = factory)
+            ActivationScreen(
+                viewModel = vm,
+                canNavigateBack = true,
+                onNavigateBack = { navController.popBackStack() },
+                onActivated = {
+                    licenseStatus = app.licenseManager.checkLicenseStatus()
+                    navController.popBackStack()
                 }
             )
         }
@@ -173,7 +246,8 @@ fun AppNavGraph() {
             val vm: AppSettingsViewModel = viewModel(factory = factory)
             AppSettingsScreen(
                 viewModel = vm,
-                onNavigateBack = { navController.popBackStack() }
+                onNavigateBack = { navController.popBackStack() },
+                onOpenActivationScreen = { navController.navigate(AppRoutes.ACTIVATION_MANAGE) }
             )
         }
     }

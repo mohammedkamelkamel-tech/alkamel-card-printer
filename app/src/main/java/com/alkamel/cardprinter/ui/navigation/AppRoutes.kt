@@ -2,6 +2,8 @@ package com.alkamel.cardprinter.ui.navigation
 
 object AppRoutes {
     const val SPLASH = "splash"
+    const val ACTIVATION = "activation"
+    const val ACTIVATION_MANAGE = "activation_manage"
     const val LOGIN = "login"
     const val DASHBOARD = "dashboard"
     const val USER_MANAGER_CARDS = "user_manager_cards"

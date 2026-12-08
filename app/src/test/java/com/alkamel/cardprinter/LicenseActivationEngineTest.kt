@@ -1,0 +1,355 @@
+package com.alkamel.cardprinter
+
+import com.alkamel.cardprinter.data.license.DeviceIdGenerator
+import com.alkamel.cardprinter.data.license.InvalidLicenseReason
+import com.alkamel.cardprinter.data.license.LicenseActivationVerifier
+import com.alkamel.cardprinter.data.license.LicenseDateUtils
+import com.alkamel.cardprinter.data.license.LicenseManager
+import com.alkamel.cardprinter.data.license.LicenseMessages
+import com.alkamel.cardprinter.data.license.LicenseStorageReadResult
+import com.alkamel.cardprinter.data.license.LicenseStore
+import com.alkamel.cardprinter.data.license.LicenseType
+import com.alkamel.cardprinter.data.license.LicenseVaultCrypto
+import com.alkamel.cardprinter.data.license.LicenseVerificationResult
+import com.alkamel.cardprinter.data.license.LocalLicenseStatus
+import com.alkamel.cardprinter.data.license.VerifiedLicenseRecord
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
+
+class LicenseActivationEngineTest {
+
+    private val utcZone: TimeZone = TimeZone.getTimeZone("UTC")
+
+    private fun utcMillis(year: Int, month: Int, day: Int, hour: Int = 12): Long {
+        val cal = Calendar.getInstance(utcZone, Locale.US)
+        cal.clear()
+        cal.set(year, month - 1, day, hour, 0, 0)
+        return cal.timeInMillis
+    }
+
+    @Test
+    fun deviceIdGenerator_isDeterministic_readableFormat_andPackageBound() {
+        val id1 = DeviceIdGenerator.generateDeviceIdFromRaw("a1b2c3d4e5f60789")
+        val id2 = DeviceIdGenerator.generateDeviceIdFromRaw("A1B2C3D4E5F60789  ")
+        val idOtherDevice = DeviceIdGenerator.generateDeviceIdFromRaw("9988776655443322")
+        val idOtherPkg = DeviceIdGenerator.generateDeviceIdFromRaw(
+            androidId = "a1b2c3d4e5f60789",
+            packageName = "com.other.app"
+        )
+
+        assertEquals(id1, id2)
+        assertTrue(DeviceIdGenerator.isValidDeviceIdFormat(id1))
+        assertTrue(id1.startsWith("ALK-"))
+        assertEquals(18, id1.length)
+        assertNotEquals(id1, idOtherDevice)
+        assertNotEquals(id1, idOtherPkg)
+
+        // التحقق من تطبيع المعرّف عند إدخاله بدون شرطات أو بأحرف صغيرة
+        val compact = id1.replace("-", "").lowercase(Locale.US)
+        assertEquals(id1, DeviceIdGenerator.normalizeDeviceId(compact))
+    }
+
+    @Test
+    fun lifetimeCode_succeedsOnMatchingDevice_andFailsOnDifferentDevice() {
+        val deviceA = DeviceIdGenerator.generateDeviceIdFromRaw("device-alpha-001")
+        val deviceB = DeviceIdGenerator.generateDeviceIdFromRaw("device-beta-002")
+
+        val codeForA = LicenseActivationVerifier.generateActivationCode(
+            deviceId = deviceA,
+            licenseType = LicenseType.LIFETIME
+        )
+
+        val validResult = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = codeForA,
+            currentDeviceId = deviceA,
+            currentDateMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(validResult is LicenseVerificationResult.Valid)
+        val valid = validResult as LicenseVerificationResult.Valid
+        assertEquals(LicenseType.LIFETIME, valid.licenseType)
+        assertNull(valid.expiryDateIso)
+        assertNull(valid.daysRemaining)
+        assertEquals(codeForA, valid.normalizedCode)
+
+        // التحقق بمدخلات مرنة (أحرف صغيرة وبدون شرطات)
+        val looseResult = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = "  ${codeForA.replace("-", "").lowercase(Locale.US)}  ",
+            currentDeviceId = deviceA,
+            currentDateMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(looseResult is LicenseVerificationResult.Valid)
+
+        // نفس الكود على جهاز مختلف يجب أن يفشل تماماً
+        val wrongDeviceResult = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = codeForA,
+            currentDeviceId = deviceB,
+            currentDateMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(wrongDeviceResult is LicenseVerificationResult.Invalid)
+        assertEquals(
+            InvalidLicenseReason.SIGNATURE_OR_DEVICE_MISMATCH,
+            (wrongDeviceResult as LicenseVerificationResult.Invalid).reason
+        )
+    }
+
+    @Test
+    fun expiringCode_validUntilExpiryDay_expiresNextDay_andRejectsDateTampering() {
+        val deviceA = DeviceIdGenerator.generateDeviceIdFromRaw("device-expiring-001")
+        val code = LicenseActivationVerifier.generateActivationCode(
+            deviceId = deviceA,
+            licenseType = LicenseType.EXPIRING,
+            expiryDateIso = "2026-12-10"
+        )
+
+        // قبل تاريخ الانتهاء بيومين
+        val beforeExpiry = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = code,
+            currentDeviceId = deviceA,
+            currentDateMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(beforeExpiry is LicenseVerificationResult.Valid)
+        assertEquals(2L, (beforeExpiry as LicenseVerificationResult.Valid).daysRemaining)
+        assertEquals("2026-12-10", beforeExpiry.expiryDateIso)
+
+        // في يوم الانتهاء نفسه (آخر يوم سارٍ)
+        val onExpiryDay = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = code,
+            currentDeviceId = deviceA,
+            currentDateMillis = utcMillis(2026, 12, 10),
+            timeZone = utcZone
+        )
+        assertTrue(onExpiryDay is LicenseVerificationResult.Valid)
+        assertEquals(0L, (onExpiryDay as LicenseVerificationResult.Valid).daysRemaining)
+
+        // بعد تاريخ الانتهاء بيوم واحد -> يجب أن ينتهي بالرسالة المطلوبة بالضبط
+        val afterExpiry = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = code,
+            currentDeviceId = deviceA,
+            currentDateMillis = utcMillis(2026, 12, 11),
+            timeZone = utcZone
+        )
+        assertTrue(afterExpiry is LicenseVerificationResult.Expired)
+        val expired = afterExpiry as LicenseVerificationResult.Expired
+        assertEquals("2026-12-10", expired.expiryDateIso)
+        assertEquals("انتهت صلاحية الاشتراك", expired.message)
+
+        // محاولة تعديل تاريخ الانتهاء داخل الكود يدوياً لتمديده -> يجب أن يفشل التوقيع فوراً
+        val tamperedDateCode = code.replace("20261210", "20301210")
+        val tamperedResult = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = tamperedDateCode,
+            currentDeviceId = deviceA,
+            currentDateMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(tamperedResult is LicenseVerificationResult.Invalid)
+        assertEquals(
+            InvalidLicenseReason.SIGNATURE_OR_DEVICE_MISMATCH,
+            (tamperedResult as LicenseVerificationResult.Invalid).reason
+        )
+
+        // تاريخ تقويمي غير موجود (30 فبراير) -> يُرفض
+        val invalidDateCode = code.replace("20261210", "20260230")
+        val invalidDateResult = LicenseActivationVerifier.verifyActivationCode(
+            activationCode = invalidDateCode,
+            currentDeviceId = deviceA,
+            currentDateMillis = utcMillis(2026, 12, 8),
+            timeZone = utcZone
+        )
+        assertTrue(invalidDateResult is LicenseVerificationResult.Invalid)
+        assertEquals(
+            InvalidLicenseReason.INVALID_DATE,
+            (invalidDateResult as LicenseVerificationResult.Invalid).reason
+        )
+    }
+
+    @Test
+    fun encryptedVaultCrypto_roundTrips_andRejectsTamperingOrWrongDevice() {
+        val deviceA = DeviceIdGenerator.generateDeviceIdFromRaw("vault-device-a")
+        val deviceB = DeviceIdGenerator.generateDeviceIdFromRaw("vault-device-b")
+        val code = LicenseActivationVerifier.generateActivationCode(
+            deviceId = deviceA,
+            licenseType = LicenseType.EXPIRING,
+            expiryDateIso = "2027-06-30"
+        )
+        val record = VerifiedLicenseRecord(
+            deviceId = deviceA,
+            licenseType = LicenseType.EXPIRING,
+            expiryDateIso = "2027-06-30",
+            activationCode = code,
+            activatedAtMillis = utcMillis(2026, 12, 8),
+            lastVerifiedAtMillis = utcMillis(2026, 12, 8)
+        )
+
+        val serialized = LicenseVaultCrypto.serializeRecord(record)
+        val keyA = LicenseVaultCrypto.deriveDeviceFallbackAesKey(deviceA)
+        val (ivHex, cipherHex) = LicenseVaultCrypto.encryptWithKey(
+            plaintext = serialized,
+            secretKey = keyA,
+            deviceId = deviceA,
+            useKeystoreGeneratedIv = false
+        )
+
+        val decrypted = LicenseVaultCrypto.decryptWithKey(ivHex, cipherHex, keyA, deviceA)
+        assertNotNull(decrypted)
+        assertEquals(record, LicenseVaultCrypto.deserializeRecord(decrypted!!))
+
+        // فك التشفير على جهاز آخر يجب أن يفشل بسبب اختلاف المفتاح و AAD
+        val keyB = LicenseVaultCrypto.deriveDeviceFallbackAesKey(deviceB)
+        assertNull(LicenseVaultCrypto.decryptWithKey(ivHex, cipherHex, keyB, deviceB))
+        assertNull(LicenseVaultCrypto.decryptWithKey(ivHex, cipherHex, keyA, deviceB))
+
+        // تعديل بايت واحد من النص المشفّر يجب أن يفشل مصادقة GCM فوراً
+        val flippedChar = if (cipherHex.first() == '0') '1' else '0'
+        val tamperedCipher = flippedChar + cipherHex.substring(1)
+        assertNull(LicenseVaultCrypto.decryptWithKey(ivHex, tamperedCipher, keyA, deviceA))
+    }
+
+    @Test
+    fun licenseManager_offlineLifecycle_handlesActivationExpiryAndClockRollback() {
+        val deviceA = DeviceIdGenerator.generateDeviceIdFromRaw("manager-device-a")
+        val deviceB = DeviceIdGenerator.generateDeviceIdFromRaw("manager-device-b")
+        val encryptedMemoryStore = InMemoryEncryptedLicenseStore()
+
+        val managerA = LicenseManager(
+            deviceIdProvider = { deviceA },
+            storage = encryptedMemoryStore
+        )
+
+        // قبل التفعيل
+        assertEquals(LocalLicenseStatus.NotActivated, managerA.checkLicenseStatus(utcMillis(2026, 12, 8), utcZone))
+        assertFalse(managerA.isActivated(utcMillis(2026, 12, 8), utcZone))
+
+        // تفعيل باشتراك محدد المدة ينتهي 2026-12-10
+        val expiringCode = LicenseActivationVerifier.generateActivationCode(
+            deviceId = deviceA,
+            licenseType = LicenseType.EXPIRING,
+            expiryDateIso = "2026-12-10"
+        )
+        val activateResult = managerA.activate(expiringCode, utcMillis(2026, 12, 8), utcZone)
+        assertTrue(activateResult is LicenseVerificationResult.Valid)
+
+        // العمل بدون إنترنت في اليوم التالي (ساري المفعول)
+        val activeStatus = managerA.checkLicenseStatus(utcMillis(2026, 12, 9), utcZone)
+        assertTrue(activeStatus is LocalLicenseStatus.Active)
+        assertEquals(1L, (activeStatus as LocalLicenseStatus.Active).daysRemaining)
+        assertTrue(managerA.isActivated(utcMillis(2026, 12, 9), utcZone))
+
+        // عند تجاوز تاريخ الانتهاء (2026-12-11) يقفل التطبيق وتظهر رسالة «انتهت صلاحية الاشتراك»
+        val expiredStatus = managerA.checkLicenseStatus(utcMillis(2026, 12, 11), utcZone)
+        assertTrue(expiredStatus is LocalLicenseStatus.Expired)
+        assertEquals(LicenseMessages.SUBSCRIPTION_EXPIRED, (expiredStatus as LocalLicenseStatus.Expired).message)
+        assertFalse(managerA.isActivated(utcMillis(2026, 12, 11), utcZone))
+
+        // إذا حاول المستخدم إرجاع ساعة الجهاز للخلف (2026-12-09) بعد الانتهاء -> يظل منتهياً ومقفلاً!
+        val rollbackAfterExpiry = managerA.checkLicenseStatus(utcMillis(2026, 12, 9), utcZone)
+        assertTrue(rollbackAfterExpiry is LocalLicenseStatus.Expired)
+        assertTrue((rollbackAfterExpiry as LocalLicenseStatus.Expired).clockRollbackDetected)
+        assertEquals("انتهت صلاحية الاشتراك", rollbackAfterExpiry.message)
+
+        // إذا نُقلت البيانات المشفّرة نفسها إلى جهاز آخر -> يُرفض تماماً
+        val managerB = LicenseManager(
+            deviceIdProvider = { deviceB },
+            storage = encryptedMemoryStore
+        )
+        val movedStatus = managerB.checkLicenseStatus(utcMillis(2026, 12, 8), utcZone)
+        assertTrue(movedStatus is LocalLicenseStatus.InvalidOrTampered)
+    }
+
+    @Test
+    fun dateUtils_handlesLeapYearsCorrectly() {
+        assertTrue(LicenseDateUtils.isValidIsoDate("2028-02-29"))
+        assertFalse(LicenseDateUtils.isValidIsoDate("2026-02-29"))
+        assertFalse(LicenseDateUtils.isValidIsoDate("2026-13-01"))
+        assertEquals("2026-12-08", LicenseDateUtils.formatDateIso(utcMillis(2026, 12, 8), utcZone))
+    }
+
+    @Test
+    fun activationEmailHelper_containsDeviceIdAndPlan_andLoginDefaultsHaveNoPrivateRouterData() {
+        val deviceId = DeviceIdGenerator.generateDeviceIdFromRaw("gmail-test-device-1")
+        val lifetimeSubject = com.alkamel.cardprinter.ui.activation.ActivationEmailHelper
+            .buildActivationEmailSubject(deviceId, com.alkamel.cardprinter.ui.activation.RequestedPlanOption.LIFETIME)
+        val lifetimeBody = com.alkamel.cardprinter.ui.activation.ActivationEmailHelper
+            .buildActivationEmailBody(deviceId, com.alkamel.cardprinter.ui.activation.RequestedPlanOption.LIFETIME, "TestPhone")
+        val expiringBody = com.alkamel.cardprinter.ui.activation.ActivationEmailHelper
+            .buildActivationEmailBody(deviceId, com.alkamel.cardprinter.ui.activation.RequestedPlanOption.EXPIRING, "TestPhone")
+
+        assertTrue(lifetimeSubject.contains(deviceId))
+        assertTrue(lifetimeBody.contains(deviceId))
+        assertTrue(lifetimeBody.contains("LIFETIME"))
+        assertTrue(expiringBody.contains(deviceId))
+        assertTrue(expiringBody.contains("EXPIRING"))
+
+        val loginDefaults = com.alkamel.cardprinter.ui.login.LoginUiState()
+        assertEquals("", loginDefaults.networkName)
+        assertEquals("", loginDefaults.hostAddress)
+        assertEquals("", loginDefaults.username)
+        assertEquals("", loginDefaults.password)
+    }
+
+    /**
+     * مخزن ذاكرة مشفّر حقيقي يستخدم [LicenseVaultCrypto] للتحقق من كامل دورة التشفير والتخزين على JVM.
+     */
+    private class InMemoryEncryptedLicenseStore : LicenseStore {
+        private var encryptedEnvelope: String? = null
+        private var integritySeal: String? = null
+
+        override fun saveLicense(record: VerifiedLicenseRecord): Boolean {
+            val normalizedDeviceId = DeviceIdGenerator.normalizeDeviceId(record.deviceId)
+            val serialized = LicenseVaultCrypto.serializeRecord(record.copy(deviceId = normalizedDeviceId))
+            val key = LicenseVaultCrypto.deriveDeviceFallbackAesKey(normalizedDeviceId)
+            val (ivHex, cipherHex) = LicenseVaultCrypto.encryptWithKey(
+                plaintext = serialized,
+                secretKey = key,
+                deviceId = normalizedDeviceId,
+                useKeystoreGeneratedIv = false
+            )
+            val envelope = "DV1:$ivHex:$cipherHex"
+            encryptedEnvelope = envelope
+            integritySeal = LicenseVaultCrypto.computeIntegritySeal(normalizedDeviceId, envelope)
+            return true
+        }
+
+        override fun readLicense(expectedDeviceId: String): LicenseStorageReadResult {
+            val envelope = encryptedEnvelope
+            val seal = integritySeal
+            if (envelope == null && seal == null) return LicenseStorageReadResult.Empty
+            if (envelope == null || seal == null) return LicenseStorageReadResult.TamperedOrCorrupted
+            val normalizedDeviceId = DeviceIdGenerator.normalizeDeviceId(expectedDeviceId)
+            if (!LicenseVaultCrypto.verifyIntegritySeal(normalizedDeviceId, envelope, seal)) {
+                return LicenseStorageReadResult.TamperedOrCorrupted
+            }
+            val parts = envelope.split(":")
+            if (parts.size != 3) return LicenseStorageReadResult.TamperedOrCorrupted
+            val key = LicenseVaultCrypto.deriveDeviceFallbackAesKey(normalizedDeviceId)
+            val plaintext = LicenseVaultCrypto.decryptWithKey(parts[1], parts[2], key, normalizedDeviceId)
+                ?: return LicenseStorageReadResult.TamperedOrCorrupted
+            val record = LicenseVaultCrypto.deserializeRecord(plaintext)
+                ?: return LicenseStorageReadResult.TamperedOrCorrupted
+            return LicenseStorageReadResult.Loaded(record)
+        }
+
+        override fun updateLastVerifiedTimestamp(expectedDeviceId: String, lastVerifiedAtMillis: Long): Boolean {
+            val current = readLicense(expectedDeviceId)
+            if (current !is LicenseStorageReadResult.Loaded) return false
+            if (lastVerifiedAtMillis <= current.record.lastVerifiedAtMillis) return true
+            return saveLicense(current.record.copy(lastVerifiedAtMillis = lastVerifiedAtMillis))
+        }
+
+        override fun clearLicense() {
+            encryptedEnvelope = null
+            integritySeal = null
+        }
+    }
+}

@@ -11,7 +11,7 @@ data class SavedNetworkEntity(
     val networkName: String,
     val hostAddress: String,
     val port: Int = 8728,
-    val username: String = "admin",
+    val username: String = "",
     val password: String = "",
     val loadType: NetworkLoadType = NetworkLoadType.LOAD_USER_MANAGER,
     val isDefault: Boolean = false,
