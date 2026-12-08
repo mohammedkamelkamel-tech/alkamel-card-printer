@@ -77,12 +77,20 @@ jobs:
           FALLBACK_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           FALLBACK_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           FALLBACK_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          EFFECTIVE_KEYSTORE_B64="${RELEASE_KEYSTORE_BASE64:-$FALLBACK_KEYSTORE_BASE64}"
-          EFFECTIVE_STORE_PASS="${RELEASE_STORE_PASSWORD:-$FALLBACK_STORE_PASSWORD}"
-          EFFECTIVE_KEY_ALIAS="${RELEASE_KEY_ALIAS:-$FALLBACK_KEY_ALIAS}"
-          EFFECTIVE_KEY_PASS="${RELEASE_KEY_PASSWORD:-${FALLBACK_KEY_PASSWORD:-$EFFECTIVE_STORE_PASS}}"
+          EFFECTIVE_KEYSTORE_B64="${RELEASE_KEYSTORE_BASE64:-${FALLBACK_KEYSTORE_BASE64:-${ANDROID_KEYSTORE_BASE64:-$SIGNING_KEYSTORE_BASE64}}}"
+          EFFECTIVE_STORE_PASS="${RELEASE_STORE_PASSWORD:-${FALLBACK_STORE_PASSWORD:-${ANDROID_STORE_PASSWORD:-$SIGNING_STORE_PASSWORD}}}"
+          EFFECTIVE_KEY_ALIAS="${RELEASE_KEY_ALIAS:-${FALLBACK_KEY_ALIAS:-${ANDROID_KEY_ALIAS:-$SIGNING_KEY_ALIAS}}}"
+          EFFECTIVE_KEY_PASS="${RELEASE_KEY_PASSWORD:-${FALLBACK_KEY_PASSWORD:-${ANDROID_KEY_PASSWORD:-${SIGNING_KEY_PASSWORD:-$EFFECTIVE_STORE_PASS}}}}"
 
           if [ -n "$EFFECTIVE_KEYSTORE_B64" ]; then
             if [ -z "$EFFECTIVE_STORE_PASS" ] || [ -z "$EFFECTIVE_KEY_ALIAS" ]; then
@@ -145,14 +153,14 @@ jobs:
       - name: Build Minified Release APK (R8 + Resource Shrinking)
         shell: bash
         run: |
-          gradle :app:assembleRelease --no-daemon --stacktrace --console=plain --max-workers=2 || \
-          gradle :app:assembleRelease --no-daemon --stacktrace --console=plain --max-workers=2 --refresh-dependencies
+          gradle :app:assembleRelease -PAPP_VERSION_CODE="$APP_VERSION_CODE" -PAPP_VERSION_NAME="$APP_VERSION_NAME" --no-daemon --stacktrace --console=plain --max-workers=2 || \
+          gradle :app:assembleRelease -PAPP_VERSION_CODE="$APP_VERSION_CODE" -PAPP_VERSION_NAME="$APP_VERSION_NAME" --no-daemon --stacktrace --console=plain --max-workers=2 --refresh-dependencies
 
       - name: Build Debug APK
         shell: bash
         run: |
-          gradle :app:assembleDebug --no-daemon --stacktrace --console=plain --max-workers=2 || \
-          gradle :app:assembleDebug --no-daemon --stacktrace --console=plain --max-workers=2 --refresh-dependencies
+          gradle :app:assembleDebug -PAPP_VERSION_CODE="$APP_VERSION_CODE" -PAPP_VERSION_NAME="$APP_VERSION_NAME" --no-daemon --stacktrace --console=plain --max-workers=2 || \
+          gradle :app:assembleDebug -PAPP_VERSION_CODE="$APP_VERSION_CODE" -PAPP_VERSION_NAME="$APP_VERSION_NAME" --no-daemon --stacktrace --console=plain --max-workers=2 --refresh-dependencies
 
       - name: Prepare Release & Debug APKs
         shell: bash
@@ -164,18 +172,32 @@ jobs:
           cp "$DEBUG_APK" alkamel-card-printer-debug.apk
           ls -lh alkamel-card-printer-release.apk alkamel-card-printer-debug.apk
 
-      - name: Verify APK Signing & Version Metadata
+      - name: Verify Unified APK Signing & Version Metadata
         shell: bash
         run: |
           set -euo pipefail
           BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
-            "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs alkamel-card-printer-release.apk
+            RELEASE_CERT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs alkamel-card-printer-release.apk)
+            DEBUG_CERT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs alkamel-card-printer-debug.apk)
+            echo "$RELEASE_CERT"
+            REL_SHA=$(printf '%s\n' "$RELEASE_CERT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print $NF}')
+            DBG_SHA=$(printf '%s\n' "$DEBUG_CERT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print $NF}')
+            if [ -n "$REL_SHA" ] && [ -n "$DBG_SHA" ] && [ "$REL_SHA" != "$DBG_SHA" ]; then
+              echo "::error::Signing certificate mismatch between Release ($REL_SHA) and Debug ($DBG_SHA) APKs!"
+              exit 1
+            fi
+            echo "Verified unified APK signing certificate SHA-256: $REL_SHA"
           else
             keytool -printcert -jarfile alkamel-card-printer-release.apk | grep -Ei 'Owner:|SHA-?256:' || true
           fi
           if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/aapt2" ]; then
-            "$BUILD_TOOLS_DIR/aapt2" dump badging alkamel-card-printer-release.apk | head -n 3
+            BADGING=$("$BUILD_TOOLS_DIR/aapt2" dump badging alkamel-card-printer-release.apk | head -n 3)
+            echo "$BADGING"
+            if ! printf '%s\n' "$BADGING" | grep -q "versionCode='${APP_VERSION_CODE}'"; then
+              echo "::error::Built APK versionCode does not match expected APP_VERSION_CODE=${APP_VERSION_CODE}"
+              exit 1
+            fi
           fi
 
       - name: Publish APKs to GitHub Releases

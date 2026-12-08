@@ -11,15 +11,15 @@ android {
 
     val baseVersionCode = 1000
     val explicitVersionCode = providers.gradleProperty("APP_VERSION_CODE").orNull?.toIntOrNull()
-        ?: System.getenv("APP_VERSION_CODE")?.toIntOrNull()
-    val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+        ?: providers.environmentVariable("APP_VERSION_CODE").orNull?.toIntOrNull()
+    val ciRunNumber = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull()
     val computedVersionCode = (
         explicitVersionCode
             ?: if (ciRunNumber != null) baseVersionCode + ciRunNumber else baseVersionCode + 1
         ).coerceAtLeast(1)
     val computedVersionName = providers.gradleProperty("APP_VERSION_NAME").orNull
         ?.takeIf { it.isNotBlank() }
-        ?: System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
+        ?: providers.environmentVariable("APP_VERSION_NAME").orNull?.takeIf { it.isNotBlank() }
         ?: "1.0.$computedVersionCode"
 
     defaultConfig {
@@ -36,14 +36,14 @@ android {
 
     signingConfigs {
         val storeFilePath = providers.gradleProperty("RELEASE_STORE_FILE").orNull
-            ?: System.getenv("RELEASE_STORE_FILE")
+            ?: providers.environmentVariable("RELEASE_STORE_FILE").orNull
         val storePasswordEnv = providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
-            ?: System.getenv("RELEASE_STORE_PASSWORD")
+            ?: providers.environmentVariable("RELEASE_STORE_PASSWORD").orNull
         val keyAliasEnv = providers.gradleProperty("RELEASE_KEY_ALIAS").orNull
-            ?: System.getenv("RELEASE_KEY_ALIAS")
+            ?: providers.environmentVariable("RELEASE_KEY_ALIAS").orNull
         val keyPasswordEnv = (
             providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
-                ?: System.getenv("RELEASE_KEY_PASSWORD")
+                ?: providers.environmentVariable("RELEASE_KEY_PASSWORD").orNull
             )?.takeIf { it.isNotBlank() } ?: storePasswordEnv
 
         if (!storeFilePath.isNullOrBlank() &&
@@ -66,12 +66,14 @@ android {
         }
     }
 
+    val unifiedSigningConfig = signingConfigs.findByName("release")
+        ?: signingConfigs.getByName("debug")
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
+            signingConfig = unifiedSigningConfig
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -79,6 +81,7 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            signingConfig = unifiedSigningConfig
         }
     }
 
