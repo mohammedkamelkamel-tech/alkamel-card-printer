@@ -1,10 +1,15 @@
 package com.alkamel.cardprinter
 
 import com.alkamel.cardprinter.data.local.converter.AlkamelTypeConverters
+import com.alkamel.cardprinter.data.local.entity.NetworkDeviceEntity
 import com.alkamel.cardprinter.data.local.model.DefaultDeviceLocationGroups
 import com.alkamel.cardprinter.data.local.model.DeviceCheckMethod
 import com.alkamel.cardprinter.data.local.model.DeviceConnectionStatus
 import com.alkamel.cardprinter.data.local.model.NetworkDeviceType
+import com.alkamel.cardprinter.data.network.CoordinateParseResult
+import com.alkamel.cardprinter.data.network.DeviceGpsHelper
+import com.alkamel.cardprinter.data.network.IpRangeParseResult
+import com.alkamel.cardprinter.data.network.NetworkDeviceBackupCodec
 import com.alkamel.cardprinter.data.network.NetworkDeviceCredentialCipher
 import com.alkamel.cardprinter.data.network.NetworkDevicePingEngine
 import com.alkamel.cardprinter.data.network.PingOutputParser
@@ -176,5 +181,178 @@ class NetworkDeviceMonitorTest {
         assertTrue(DefaultDeviceLocationGroups.ALL.contains(DefaultDeviceLocationGroups.MAIN_SITE))
         assertTrue(DefaultDeviceLocationGroups.ALL.contains(DefaultDeviceLocationGroups.DISTRIBUTION_POINTS))
         assertTrue(DefaultDeviceLocationGroups.ALL.contains(DefaultDeviceLocationGroups.MAIN_SERVER))
+    }
+
+    @Test
+    fun ipRangeParser_parsesFullAndShorthandRanges_andRejectsInvalidOrOversized() {
+        assertTrue(NetworkDevicePingEngine.isIpRangeInput("10.0.0.4-10.0.0.9"))
+        assertTrue(NetworkDevicePingEngine.isIpRangeInput("10.0.0.4 - 10.0.0.9"))
+        assertTrue(NetworkDevicePingEngine.isIpRangeInput("10.0.0.4-9"))
+        assertFalse(NetworkDevicePingEngine.isIpRangeInput("10.0.0.4"))
+        assertFalse(NetworkDevicePingEngine.isIpRangeInput("mikrotik-core.local"))
+
+        val fullRange = NetworkDevicePingEngine.parseIpRange("10.0.0.4-10.0.0.9")
+        assertTrue(fullRange is IpRangeParseResult.Valid)
+        fullRange as IpRangeParseResult.Valid
+        assertEquals(6, fullRange.ips.size)
+        assertEquals("10.0.0.4", fullRange.ips.first())
+        assertEquals("10.0.0.9", fullRange.ips.last())
+
+        val shorthandRange = NetworkDevicePingEngine.parseIpRange("10.0.0.4-9")
+        assertTrue(shorthandRange is IpRangeParseResult.Valid)
+        assertEquals(fullRange.ips, (shorthandRange as IpRangeParseResult.Valid).ips)
+
+        val reversedRange = NetworkDevicePingEngine.parseIpRange("10.0.0.9-10.0.0.4")
+        assertTrue(reversedRange is IpRangeParseResult.Invalid)
+
+        val tooLargeRange = NetworkDevicePingEngine.parseIpRange("10.0.0.1-10.0.2.10")
+        assertTrue(tooLargeRange is IpRangeParseResult.Invalid)
+
+        val injectionRange = NetworkDevicePingEngine.parseIpRange("10.0.0.1-10.0.0.5; rm -rf /")
+        assertTrue(injectionRange is IpRangeParseResult.Invalid)
+    }
+
+    @Test
+    fun autoDeviceName_andManagementUrlBuilder_workForAllDeviceTypes() {
+        assertEquals(
+            "AP-10.0.0.4",
+            NetworkDevicePingEngine.buildAutoDeviceName("", NetworkDeviceType.ACCESS_POINT, "10.0.0.4")
+        )
+        assertEquals(
+            "MT-10.0.0.1",
+            NetworkDevicePingEngine.buildAutoDeviceName("  ", NetworkDeviceType.MIKROTIK, "10.0.0.1")
+        )
+        assertEquals(
+            "Sector1-10.0.0.8",
+            NetworkDevicePingEngine.buildAutoDeviceName("Sector1", NetworkDeviceType.NANOSTATION, "10.0.0.8")
+        )
+
+        assertEquals(
+            "http://10.0.0.4",
+            NetworkDevicePingEngine.buildDeviceManagementUrl("10.0.0.4", 80, NetworkDeviceType.ACCESS_POINT)
+        )
+        assertEquals(
+            "http://10.0.0.1",
+            NetworkDevicePingEngine.buildDeviceManagementUrl("10.0.0.1", 8291, NetworkDeviceType.MIKROTIK)
+        )
+        assertEquals(
+            "https://10.0.0.5",
+            NetworkDevicePingEngine.buildDeviceManagementUrl("10.0.0.5", 443, NetworkDeviceType.UBIQUITI)
+        )
+        assertEquals(
+            "http://10.0.0.6:8080",
+            NetworkDevicePingEngine.buildDeviceManagementUrl("10.0.0.6", 8080, NetworkDeviceType.ROUTER)
+        )
+        assertEquals(
+            "https://10.0.0.7:8443",
+            NetworkDevicePingEngine.buildDeviceManagementUrl("10.0.0.7", 8443, NetworkDeviceType.SERVER)
+        )
+        assertNull(
+            NetworkDevicePingEngine.buildDeviceManagementUrl("bad;ip", 80, NetworkDeviceType.OTHER)
+        )
+    }
+
+    @Test
+    fun gpsHelper_parsesValidAndArabicDigits_rejectsInvalid_andBuildsMapsUris() {
+        assertTrue(DeviceGpsHelper.parseCoordinatePair("", "") is CoordinateParseResult.Empty)
+        assertTrue(DeviceGpsHelper.parseCoordinatePair("   ", "  ") is CoordinateParseResult.Empty)
+
+        val valid = DeviceGpsHelper.parseCoordinatePair("15.369445", "44.191006")
+        assertTrue(valid is CoordinateParseResult.Valid)
+        valid as CoordinateParseResult.Valid
+        assertEquals(15.369445, valid.latitude, 0.000001)
+        assertEquals(44.191006, valid.longitude, 0.000001)
+
+        // Arabic-Indic digits + decimal comma normalization
+        val arabicValid = DeviceGpsHelper.parseCoordinatePair("١٥٫٣٦٩٤٤٥", "٤٤,١٩١٠٠٦")
+        assertTrue(arabicValid is CoordinateParseResult.Valid)
+        arabicValid as CoordinateParseResult.Valid
+        assertEquals(15.369445, arabicValid.latitude, 0.000001)
+        assertEquals(44.191006, arabicValid.longitude, 0.000001)
+
+        // Single coordinate without its pair must be rejected
+        assertTrue(DeviceGpsHelper.parseCoordinatePair("15.369445", "") is CoordinateParseResult.Invalid)
+        assertTrue(DeviceGpsHelper.parseCoordinatePair("", "44.191006") is CoordinateParseResult.Invalid)
+
+        // Out-of-bounds and non-numeric must be rejected
+        assertTrue(DeviceGpsHelper.parseCoordinatePair("95.0", "44.1") is CoordinateParseResult.Invalid)
+        assertTrue(DeviceGpsHelper.parseCoordinatePair("15.0", "181.5") is CoordinateParseResult.Invalid)
+        assertTrue(DeviceGpsHelper.parseCoordinatePair("abc", "44.1") is CoordinateParseResult.Invalid)
+
+        assertEquals(
+            "15.369445, 44.191006",
+            DeviceGpsHelper.formatCoordinateSummary(15.369445, 44.191006)
+        )
+        assertEquals(
+            "https://maps.google.com/?q=15.369445,44.191006",
+            DeviceGpsHelper.buildWebMapUrl(15.369445, 44.191006)
+        )
+        val geoUri = DeviceGpsHelper.buildGeoMapUriString(15.369445, 44.191006, "Tower AP")
+        assertTrue(geoUri.startsWith("geo:15.369445,44.191006?q=15.369445,44.191006("))
+    }
+
+    @Test
+    fun backupCodec_exportsAndRestoresDevicesWithAndWithoutGpsCoordinates() {
+        val deviceWithGps = NetworkDeviceEntity(
+            id = 1L,
+            name = "نانو قطاع \"أ\"",
+            ipAddress = "10.0.0.4",
+            macAddress = "AA:BB:CC:DD:EE:01",
+            deviceType = NetworkDeviceType.NANOSTATION,
+            manufacturer = "Ubiquiti",
+            locationGroup = DefaultDeviceLocationGroups.DISTRIBUTION_POINTS,
+            deviceNumber = "NS-04",
+            checkMethod = DeviceCheckMethod.AUTO,
+            port = 80,
+            username = "ubnt",
+            encryptedPassword = "should-not-be-exported",
+            notes = "برج الشمال\nارتفاع 25 متر",
+            latitude = 15.369445,
+            longitude = 44.191006
+        )
+        val deviceWithoutGps = NetworkDeviceEntity(
+            id = 2L,
+            name = "مايكروتك رئيسي",
+            ipAddress = "192.168.88.1",
+            deviceType = NetworkDeviceType.MIKROTIK,
+            manufacturer = "MikroTik",
+            locationGroup = DefaultDeviceLocationGroups.MAIN_SERVER,
+            checkMethod = DeviceCheckMethod.TCP_PORT,
+            port = 8291,
+            latitude = null,
+            longitude = null
+        )
+
+        val json = NetworkDeviceBackupCodec.exportToJson(
+            devices = listOf(deviceWithGps, deviceWithoutGps),
+            exportedAtMillis = 1770000000000L
+        )
+
+        // Encrypted password must never be exported in plaintext backup JSON
+        assertFalse(json.contains("should-not-be-exported"))
+        assertTrue(json.contains("15.369445"))
+        assertTrue(json.contains("44.191006"))
+
+        val parsedResult = NetworkDeviceBackupCodec.parseFromJson(json)
+        assertTrue(parsedResult.isSuccess)
+        val records = parsedResult.getOrThrow()
+        assertEquals(2, records.size)
+
+        val first = records[0]
+        assertEquals("نانو قطاع \"أ\"", first.name)
+        assertEquals("10.0.0.4", first.ipAddress)
+        assertEquals("AA:BB:CC:DD:EE:01", first.macAddress)
+        assertEquals(NetworkDeviceType.NANOSTATION, first.deviceType)
+        assertEquals("برج الشمال\nارتفاع 25 متر", first.notes)
+        assertEquals(15.369445, first.latitude!!, 0.000001)
+        assertEquals(44.191006, first.longitude!!, 0.000001)
+
+        val second = records[1]
+        assertEquals("مايكروتك رئيسي", second.name)
+        assertEquals("192.168.88.1", second.ipAddress)
+        assertEquals(DeviceCheckMethod.TCP_PORT, second.checkMethod)
+        assertEquals(8291, second.port)
+        assertNull(second.latitude)
+        assertNull(second.longitude)
     }
 }

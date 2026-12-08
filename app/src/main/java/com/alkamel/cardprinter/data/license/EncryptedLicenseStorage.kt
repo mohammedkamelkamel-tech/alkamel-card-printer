@@ -208,6 +208,7 @@ class EncryptedLicenseStorage(
         return prefs.edit()
             .putString(KEY_ENCRYPTED_ENVELOPE, envelope)
             .putString(KEY_INTEGRITY_SEAL, seal)
+            .putString(SharedPreferencesDeviceIdStore.KEY_VAULT_MIRROR_DEVICE_ID, normalizedDeviceId)
             .commit()
     }
 

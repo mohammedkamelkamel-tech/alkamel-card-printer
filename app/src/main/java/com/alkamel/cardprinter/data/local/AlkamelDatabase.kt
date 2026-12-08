@@ -40,7 +40,7 @@ import kotlinx.coroutines.launch
         NetworkDeviceEntity::class,
         NetworkDevicePingLogEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 @TypeConverters(AlkamelTypeConverters::class)
@@ -128,13 +128,20 @@ abstract class AlkamelDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `network_devices` ADD COLUMN `latitude` REAL")
+                db.execSQL("ALTER TABLE `network_devices` ADD COLUMN `longitude` REAL")
+            }
+        }
+
         private fun buildDatabase(appContext: Context): AlkamelDatabase {
             return Room.databaseBuilder(
                 appContext,
                 AlkamelDatabase::class.java,
                 AlkamelCardPrinterApplication.DATABASE_NAME
             )
-                .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .fallbackToDestructiveMigration()
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .addCallback(

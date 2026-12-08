@@ -37,6 +37,8 @@ data class NetworkDeviceEntity(
     val lastPacketLossPercent: Int? = null,
     val lastErrorMessage: String = "",
     val lastCheckedAtMillis: Long = 0L,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
     val createdAtMillis: Long = System.currentTimeMillis(),
     val updatedAtMillis: Long = System.currentTimeMillis()
 )

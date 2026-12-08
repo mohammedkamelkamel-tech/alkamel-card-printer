@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.provider.Settings
+import java.io.File
 import java.util.Locale
 
 /**
@@ -17,41 +18,116 @@ internal interface DeviceIdStore {
 }
 
 /**
- * تنفيذ دائم عبر `SharedPreferences` في ملف مستقل لا يُمسح أثناء تحديث التطبيق
- * ولا يتأثر بمسح حالة الترخيص أو إعادة التفعيل.
+ * تنفيذ دائم عبر `SharedPreferences` في ملف مستقل مخصص لهوية الترخيص،
+ * يستخدم `.commit()` للكتابة المتزامنة الفورية ولا يُمسح أثناء تحديث التطبيق
+ * ولا يتأثر بمسح حالة التفعيل أو إعادة التفعيل.
  */
 internal class SharedPreferencesDeviceIdStore(
-    context: Context
+    context: Context,
+    prefsFileName: String = PREFS_FILE_NAME,
+    private val prefKey: String = KEY_PERSISTED_DEVICE_ID
 ) : DeviceIdStore {
 
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
-        PREFS_FILE_NAME,
+        prefsFileName,
         Context.MODE_PRIVATE
     )
 
     override fun readSavedDeviceId(): String? {
-        return prefs.getString(KEY_PERSISTED_DEVICE_ID, null)
+        return prefs.getString(prefKey, null)
     }
 
     override fun saveDeviceId(deviceId: String): Boolean {
         return prefs.edit()
-            .putString(KEY_PERSISTED_DEVICE_ID, deviceId)
+            .putString(prefKey, deviceId)
             .commit()
     }
 
     companion object {
         const val PREFS_FILE_NAME: String = "alkamel_device_identity_v1"
         const val KEY_PERSISTED_DEVICE_ID: String = "persisted_device_id"
+        const val LICENSE_VAULT_PREFS_NAME: String = "alkamel_license_vault_v1"
+        const val KEY_VAULT_MIRROR_DEVICE_ID: String = "persisted_license_device_id"
+    }
+}
+
+/**
+ * نسخة احتياطية دائمة في ملف داخلي ضمن `noBackupFilesDir` لحماية معرّف الجهاز
+ * في حال تعذر قراءة `SharedPreferences` أثناء الترقية أو إعادة التشغيل.
+ */
+internal class FileBackupDeviceIdStore(
+    private val file: File
+) : DeviceIdStore {
+
+    override fun readSavedDeviceId(): String? {
+        return runCatching {
+            if (!file.exists()) return null
+            file.readText(Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    override fun saveDeviceId(deviceId: String): Boolean {
+        return runCatching {
+            file.parentFile?.mkdirs()
+            val tempFile = File(file.parentFile, "${file.name}.tmp")
+            tempFile.writeText(deviceId, Charsets.UTF_8)
+            if (!tempFile.renameTo(file)) {
+                file.writeText(deviceId, Charsets.UTF_8)
+                tempFile.delete()
+            }
+            true
+        }.getOrDefault(false)
+    }
+}
+
+/**
+ * مخزن مركّب متعدد الطبقات يقرأ بأولوية صارمة من أول مخزن يحتوي على معرّف صالح،
+ * ويعيد مزامنة بقية الطبقات تلقائياً لضمان عدم ضياع المعرّف أو إعادة توليده أبداً.
+ */
+internal class CompositeDeviceIdStore(
+    private val stores: List<DeviceIdStore>
+) : DeviceIdStore {
+
+    override fun readSavedDeviceId(): String? {
+        var foundValid: String? = null
+        for (store in stores) {
+            val candidate = runCatching { store.readSavedDeviceId() }.getOrNull()?.trim()
+            if (!candidate.isNullOrEmpty() && DeviceIdGenerator.isValidDeviceIdFormat(candidate)) {
+                foundValid = DeviceIdGenerator.normalizeDeviceId(candidate)
+                break
+            }
+        }
+        if (foundValid != null) {
+            // مزامنة تلقائية لأي طبقة ناقصة دون تغيير القيمة المحفوظة
+            for (store in stores) {
+                val existing = runCatching { store.readSavedDeviceId() }.getOrNull()?.trim()
+                if (existing != foundValid) {
+                    runCatching { store.saveDeviceId(foundValid) }
+                }
+            }
+        }
+        return foundValid
+    }
+
+    override fun saveDeviceId(deviceId: String): Boolean {
+        var anySaved = false
+        for (store in stores) {
+            val saved = runCatching { store.saveDeviceId(deviceId) }.getOrDefault(false)
+            if (saved) anySaved = true
+        }
+        return anySaved
     }
 }
 
 /**
  * مولّد معرّف الجهاز الفريد والثابت (Device ID) الخاص بتطبيق «الكامل-طباعة الكروت».
  *
- * يعتمد على `Settings.Secure.ANDROID_ID` مدمجاً مع اسم الحزمة (`packageName` / `com.alkamel.cardprinter`)
- * عبر تجزئة SHA-256 لإنتاج معرّف قصير ومقروء بصيغة `ALK-XXXX-XXXX-XXXX`،
- * ويُحفظ محلياً في مخزن دائم (`SharedPreferences`) حتى يُعاد استخدامه كما هو عند تحديث التطبيق
- * دون إعادة توليده أو تغيير صيغته.
+ * سياسة الثبات الصارمة:
+ * 1. أولوية القراءة دائماً من التخزين الدائم المخصص للتراخيص (`SharedPreferences` + النسخ الاحتياطية).
+ *    إذا وُجد معرّف محفوظ مسبقاً يُعاد فوراً كما هو دون إعادة توليد أو قراءة `ANDROID_ID`.
+ * 2. عند عدم وجود معرّف محفوظ فقط، يُولّد مرة واحدة بشكل حتمي (دون أي عشوائية) باستخدام
+ *    `Settings.Secure.ANDROID_ID` مع اسم الحزمة الثابت `com.alkamel.cardprinter`
+ *    بصيغة `ALK-XXXX-XXXX-XXXX` ويُحفظ فوراً في جميع طبقات التخزين الدائم.
  */
 object DeviceIdGenerator {
 
@@ -59,41 +135,78 @@ object DeviceIdGenerator {
     private const val DEVICE_ID_PREFIX: String = "ALK"
     private const val DEVICE_ID_DOMAIN: String = "alkamel-device-id-v1"
     private const val DEVICE_ID_CODE_CHARS: Int = 12
+    private const val BACKUP_FILE_NAME: String = "alkamel_license_device_id.dat"
 
     private val DEVICE_ID_REGEX = Regex(
         "^ALK-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$"
     )
 
+    @Volatile
+    private var processCachedDeviceId: String? = null
+
     /**
-     * يقرأ معرّف الجهاز المحفوظ مسبقاً على الجهاز كما هو دون تغيير،
-     * أو يولّده مرة واحدة من `ANDROID_ID` مع اسم الحزمة ويحفظه محلياً بشكل دائم
-     * بصيغة `ALK-XXXX-XXXX-XXXX`.
+     * نقطة الدخول الموحدة لطلب معرّف الجهاز في كامل التطبيق:
+     * 1. يتحقق أولاً من الذاكرة والتخزين الدائم المخصص للتراخيص، وإذا وُجد معرّف محفوظ يُعيده فوراً كما هو.
+     * 2. وإلا يولّده مرة واحدة من `ANDROID_ID` مع اسم الحزمة `com.alkamel.cardprinter` بصيغة `ALK-XXXX-XXXX-XXXX`
+     *    ويحفظه فوراً بشكل متزامن في التخزين الدائم.
      */
     @SuppressLint("HardwareIds")
+    @Synchronized
     fun getDeviceId(context: Context): String {
-        val appContext = context.applicationContext
-        val store = SharedPreferencesDeviceIdStore(appContext)
-        val resolvedPackageName = appContext.packageName
-            .orEmpty()
-            .trim()
-            .ifEmpty { APP_PACKAGE_ID }
+        val cached = processCachedDeviceId
+        if (!cached.isNullOrEmpty() && DEVICE_ID_REGEX.matches(cached)) {
+            return cached
+        }
 
-        return resolveOrPersistDeviceId(
-            store = store,
+        val appContext = context.applicationContext
+        val persistentStore = buildPersistentStore(appContext)
+        val resolved = resolveOrPersistDeviceId(
+            store = persistentStore,
             rawAndroidIdProvider = {
                 Settings.Secure.getString(
                     appContext.contentResolver,
                     Settings.Secure.ANDROID_ID
                 ).orEmpty()
             },
-            packageName = resolvedPackageName
+            packageName = APP_PACKAGE_ID
         )
+        processCachedDeviceId = resolved
+        return resolved
+    }
+
+    /**
+     * يحفظ معرّف الجهاز الموثّق في جميع طبقات التخزين الدائم عند نجاح التفعيل لتأكيد بقائه محفوظاً.
+     */
+    @Synchronized
+    internal fun ensureDeviceIdPersisted(context: Context, deviceId: String) {
+        val normalized = normalizeDeviceId(deviceId)
+        if (!DEVICE_ID_REGEX.matches(normalized)) return
+        val store = buildPersistentStore(context.applicationContext)
+        runCatching { store.saveDeviceId(normalized) }
+        processCachedDeviceId = normalized
+    }
+
+    private fun buildPersistentStore(appContext: Context): DeviceIdStore {
+        val primaryPrefs = SharedPreferencesDeviceIdStore(
+            context = appContext,
+            prefsFileName = SharedPreferencesDeviceIdStore.PREFS_FILE_NAME,
+            prefKey = SharedPreferencesDeviceIdStore.KEY_PERSISTED_DEVICE_ID
+        )
+        val vaultMirrorPrefs = SharedPreferencesDeviceIdStore(
+            context = appContext,
+            prefsFileName = SharedPreferencesDeviceIdStore.LICENSE_VAULT_PREFS_NAME,
+            prefKey = SharedPreferencesDeviceIdStore.KEY_VAULT_MIRROR_DEVICE_ID
+        )
+        val backupFile = FileBackupDeviceIdStore(
+            File(appContext.noBackupFilesDir, BACKUP_FILE_NAME)
+        )
+        return CompositeDeviceIdStore(listOf(primaryPrefs, vaultMirrorPrefs, backupFile))
     }
 
     /**
      * يحسم معرّف الجهاز بشكل حتمي وآمن ضد التغيّر أثناء التحديثات:
-     * 1. إذا وُجد معرّف صالح محفوظ مسبقاً في المخزن الدائم يُعاد كما هو فوراً دون إعادة توليد.
-     * 2. وإلا يُولّد من مصدر النظام المعتمد (`ANDROID_ID`) مع اسم الحزمة ويُحفظ دائماً.
+     * 1. إذا وُجد معرّف صالح محفوظ مسبقاً في المخزن الدائم يُعاد كما هو فوراً دون استدعاء `rawAndroidIdProvider`.
+     * 2. وإلا يُولّد مرة واحدة فقط من `ANDROID_ID` مع اسم الحزمة `com.alkamel.cardprinter` ويُحفظ فوراً.
      */
     @Synchronized
     internal fun resolveOrPersistDeviceId(
@@ -131,8 +244,8 @@ object DeviceIdGenerator {
     }
 
     /**
-     * دالة نقية ومستقلة تولّد معرّف الجهاز بصيغة `ALK-XXXX-XXXX-XXXX`
-     * انطلاقاً من `ANDROID_ID` ومعرّف الحزمة `com.alkamel.cardprinter`.
+     * دالة نقية ومستقلة وحتمية 100% تولّد معرّف الجهاز بصيغة `ALK-XXXX-XXXX-XXXX`
+     * انطلاقاً من `ANDROID_ID` ومعرّف الحزمة `com.alkamel.cardprinter` (بدون أي عشوائية).
      */
     fun generateDeviceIdFromRaw(
         androidId: String,

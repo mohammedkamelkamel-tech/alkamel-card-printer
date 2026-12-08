@@ -43,6 +43,45 @@ jobs:
           gradle-version: '8.9'
           cache-read-only: false
 
+      - name: Restore Persistent Signing Keystore Cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: alkamel-android-debug-keystore-v1
+
+      - name: Configure Persistent APK Signing Keystore
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$RELEASE_STORE_PASSWORD" ] && [ -n "$RELEASE_KEY_ALIAS" ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/alkamel-release.jks"
+            echo "RELEASE_STORE_FILE=$RUNNER_TEMP/alkamel-release.jks" >> "$GITHUB_ENV"
+            echo "RELEASE_STORE_PASSWORD=$RELEASE_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=$RELEASE_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=$RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Using persistent release signing keystore from GitHub Secrets."
+          else
+            mkdir -p "$HOME/.android"
+            if [ ! -f "$HOME/.android/debug.keystore" ]; then
+              keytool -genkeypair -noprompt \
+                -keystore "$HOME/.android/debug.keystore" \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Alkamel Card Printer,O=Alkamel,C=YE"
+              echo "Initialized persistent debug keystore for consistent APK updates."
+            else
+              echo "Restored cached persistent signing keystore."
+            fi
+          fi
+
       - name: Run Unit, License & RouterOS Protocol Tests
         shell: bash
         run: |

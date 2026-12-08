@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import com.alkamel.cardprinter.data.local.entity.NetworkDeviceEntity
 import com.alkamel.cardprinter.data.local.model.DeviceCheckMethod
 import com.alkamel.cardprinter.data.local.model.DeviceConnectionStatus
+import com.alkamel.cardprinter.data.local.model.NetworkDeviceType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -41,6 +42,21 @@ data class ParsedPingSummary(
     val packetsReceived: Int,
     val packetLossPercent: Int,
     val averageLatencyMs: Int?
+)
+
+sealed class IpRangeParseResult {
+    data class Valid(
+        val ips: List<String>,
+        val startIp: String,
+        val endIp: String
+    ) : IpRangeParseResult()
+
+    data class Invalid(val errorMessage: String) : IpRangeParseResult()
+}
+
+data class IpRangeProbeResult(
+    val ipAddress: String,
+    val checkResult: NetworkDeviceCheckResult
 )
 
 /**
@@ -143,6 +159,149 @@ object NetworkDevicePingEngine {
         val mac = rawMac.trim()
         if (mac.isEmpty()) return true
         return macAddressRegex.matches(mac)
+    }
+
+    /**
+     * Checks whether the user entered an IPv4 range expression such as:
+     * - `10.0.0.4-10.0.0.9`
+     * - `10.0.0.4 - 10.0.0.9`
+     * - `10.0.0.4-9`
+     * Does NOT misclassify regular hostnames containing hyphens like `mikrotik-core.local`.
+     */
+    fun isIpRangeInput(rawInput: String): Boolean {
+        val cleaned = rawInput.trim().replace("\u2013", "-").replace("\u2014", "-")
+        val dashIdx = cleaned.indexOf('-')
+        if (dashIdx <= 0) return false
+        val left = cleaned.substring(0, dashIdx).trim()
+        return isStrictIpv4(left)
+    }
+
+    fun isStrictIpv4(raw: String): Boolean {
+        val host = raw.trim()
+        if (!ipv4NumericLookalikeRegex.matches(host)) return false
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 &&
+                part.toIntOrNull()?.let { it in 0..255 } == true
+        }
+    }
+
+    /**
+     * Parses an IPv4 start-end range (`10.0.0.4-10.0.0.9` or shorthand `10.0.0.4-9`)
+     * into an ordered list of validated IPv4 addresses capped at [maxHosts].
+     */
+    fun parseIpRange(rawInput: String, maxHosts: Int = 254): IpRangeParseResult {
+        val normalized = rawInput.trim().replace("\u2013", "-").replace("\u2014", "-")
+        val parts = normalized.split('-')
+        if (parts.size != 2) {
+            return IpRangeParseResult.Invalid("صيغة النطاق غير صالحة (مثال: 10.0.0.4-10.0.0.9)")
+        }
+
+        val startStr = parts[0].trim()
+        val rawEndStr = parts[1].trim()
+        if (!isStrictIpv4(startStr)) {
+            return IpRangeParseResult.Invalid("عنوان البداية في النطاق غير صالح ($startStr)")
+        }
+
+        val startOctets = startStr.split('.').map { it.toInt() }
+        val endStr = if (rawEndStr.all { it.isDigit() } && rawEndStr.isNotEmpty() && rawEndStr.length <= 3) {
+            val endLast = rawEndStr.toIntOrNull()
+            if (endLast == null || endLast !in 0..255) {
+                return IpRangeParseResult.Invalid("نهاية النطاق غير صالحة ($rawEndStr)")
+            }
+            "${startOctets[0]}.${startOctets[1]}.${startOctets[2]}.$endLast"
+        } else {
+            rawEndStr
+        }
+
+        if (!isStrictIpv4(endStr)) {
+            return IpRangeParseResult.Invalid("عنوان النهاية في النطاق غير صالح ($endStr)")
+        }
+
+        val startVal = ipv4ToLong(startStr)
+        val endVal = ipv4ToLong(endStr)
+        if (endVal < startVal) {
+            return IpRangeParseResult.Invalid("يجب أن يكون عنوان النهاية أكبر من أو يساوي عنوان البداية")
+        }
+
+        val count = (endVal - startVal) + 1L
+        if (count > maxHosts.toLong()) {
+            return IpRangeParseResult.Invalid("الحد الأقصى للفحص والإضافة دفعة واحدة هو $maxHosts عنوان IP")
+        }
+
+        val ips = ArrayList<String>(count.toInt())
+        var cur = startVal
+        while (cur <= endVal) {
+            ips.add(longToIpv4(cur))
+            cur++
+        }
+        return IpRangeParseResult.Valid(ips = ips, startIp = startStr, endIp = endStr)
+    }
+
+    /**
+     * Generates a clean automatic name for range-added devices when the user leaves
+     * the name blank or enters a custom prefix.
+     */
+    fun buildAutoDeviceName(
+        prefix: String,
+        deviceType: NetworkDeviceType,
+        ipAddress: String
+    ): String {
+        val cleanIp = ipAddress.trim()
+        val cleanPrefix = prefix.trim()
+        if (cleanPrefix.isNotEmpty()) {
+            return "$cleanPrefix-$cleanIp"
+        }
+        val typeCode = when (deviceType) {
+            NetworkDeviceType.MIKROTIK -> "MT"
+            NetworkDeviceType.UBIQUITI -> "UBNT"
+            NetworkDeviceType.NANOSTATION -> "Nano"
+            NetworkDeviceType.ACCESS_POINT -> "AP"
+            NetworkDeviceType.SWITCH -> "SW"
+            NetworkDeviceType.ROUTER -> "RT"
+            NetworkDeviceType.SERVER -> "SRV"
+            NetworkDeviceType.IP_CAMERA -> "CAM"
+            NetworkDeviceType.OTHER -> "DEV"
+        }
+        return "$typeCode-$cleanIp"
+    }
+
+    /**
+     * Builds the real HTTP/HTTPS web management URL for opening a local network device
+     * in the browser (e.g. `http://10.0.0.4` or `https://10.0.0.4:8443`).
+     */
+    fun buildDeviceManagementUrl(
+        ipAddress: String,
+        port: Int,
+        deviceType: NetworkDeviceType
+    ): String? {
+        val host = ipAddress.trim()
+        if (!isValidHostOrIp(host)) return null
+
+        val isHttpsPort = port == 443 || port == 8443
+        val isCustomHttpPort = port in 1..65535 && port !in setOf(80, 443, 8291, 22, 23, 554)
+
+        return when {
+            isHttpsPort && port == 443 -> "https://$host"
+            isHttpsPort -> "https://$host:$port"
+            isCustomHttpPort -> "http://$host:$port"
+            deviceType == NetworkDeviceType.UBIQUITI && port == 443 -> "https://$host"
+            else -> "http://$host"
+        }
+    }
+
+    private fun ipv4ToLong(ip: String): Long {
+        val p = ip.split('.').map { it.toLong() }
+        return (p[0] shl 24) or (p[1] shl 16) or (p[2] shl 8) or p[3]
+    }
+
+    private fun longToIpv4(value: Long): String {
+        val a = (value ushr 24) and 0xFF
+        val b = (value ushr 16) and 0xFF
+        val c = (value ushr 8) and 0xFF
+        val d = value and 0xFF
+        return "$a.$b.$c.$d"
     }
 
     fun classifyStatus(
@@ -253,6 +412,37 @@ object NetworkDevicePingEngine {
                     val result = checkDevice(context, device)
                     onDeviceChecked(result)
                     result
+                }
+            }
+        }.awaitAll()
+    }
+
+    suspend fun scanIpRangeInParallel(
+        context: Context,
+        ipAddresses: List<String>,
+        deviceType: NetworkDeviceType,
+        checkMethod: DeviceCheckMethod,
+        port: Int,
+        maxConcurrency: Int = 8,
+        onIpChecked: suspend (IpRangeProbeResult) -> Unit
+    ): List<IpRangeProbeResult> = coroutineScope {
+        if (ipAddresses.isEmpty()) return@coroutineScope emptyList()
+        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 12))
+        ipAddresses.map { ip ->
+            async(Dispatchers.IO) {
+                semaphore.withPermit {
+                    val probeDevice = NetworkDeviceEntity(
+                        id = 0L,
+                        name = ip,
+                        ipAddress = ip,
+                        deviceType = deviceType,
+                        checkMethod = checkMethod,
+                        port = port
+                    )
+                    val result = checkDevice(context, probeDevice)
+                    val probeResult = IpRangeProbeResult(ipAddress = ip, checkResult = result)
+                    onIpChecked(probeResult)
+                    probeResult
                 }
             }
         }.awaitAll()

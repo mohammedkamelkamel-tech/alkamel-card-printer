@@ -1,7 +1,9 @@
 package com.alkamel.cardprinter
 
+import com.alkamel.cardprinter.data.license.CompositeDeviceIdStore
 import com.alkamel.cardprinter.data.license.DeviceIdGenerator
 import com.alkamel.cardprinter.data.license.DeviceIdStore
+import com.alkamel.cardprinter.data.license.FileBackupDeviceIdStore
 import com.alkamel.cardprinter.data.license.InvalidLicenseReason
 import com.alkamel.cardprinter.data.license.LicenseActivationVerifier
 import com.alkamel.cardprinter.data.license.LicenseDateUtils
@@ -21,6 +23,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
@@ -150,6 +153,78 @@ class LicenseActivationEngineTest {
             timeZone = utcZone
         )
         assertTrue(verifyExistingCode is LicenseVerificationResult.Valid)
+    }
+
+    @Test
+    fun compositeDeviceIdStore_prioritizesSavedIdAcrossAllLayers_andSelfHeals() {
+        var primarySaved: String? = null
+        var vaultMirrorSaved: String? = null
+        val tempFile = File.createTempFile("alkamel-device-id-test-", ".dat")
+        tempFile.delete()
+
+        try {
+            val primaryStore = object : DeviceIdStore {
+                override fun readSavedDeviceId(): String? = primarySaved
+                override fun saveDeviceId(deviceId: String): Boolean {
+                    primarySaved = deviceId
+                    return true
+                }
+            }
+            val vaultMirrorStore = object : DeviceIdStore {
+                override fun readSavedDeviceId(): String? = vaultMirrorSaved
+                override fun saveDeviceId(deviceId: String): Boolean {
+                    vaultMirrorSaved = deviceId
+                    return true
+                }
+            }
+            val fileBackupStore = FileBackupDeviceIdStore(tempFile)
+            val composite = CompositeDeviceIdStore(listOf(primaryStore, vaultMirrorStore, fileBackupStore))
+
+            // 1. عند عدم وجود قيمة محفوظة: يُولّد مرة واحدة فقط ويُحفظ في جميع الطبقات
+            val firstId = DeviceIdGenerator.resolveOrPersistDeviceId(
+                store = composite,
+                rawAndroidIdProvider = { "buyer-phone-android-id-001" },
+                packageName = DeviceIdGenerator.APP_PACKAGE_ID
+            )
+            assertEquals("ALK-PCRZ-EJCG-NF23", firstId)
+            assertEquals(firstId, primarySaved)
+            assertEquals(firstId, vaultMirrorSaved)
+            assertEquals(firstId, fileBackupStore.readSavedDeviceId())
+
+            // 2. إذا فُقدت الطبقة الأولى فقط، يسترجع من النسخة الاحتياطية دون إعادة توليد
+            primarySaved = null
+            var providerCalledAfterPrimaryLoss = false
+            val recoveredFromMirror = DeviceIdGenerator.resolveOrPersistDeviceId(
+                store = composite,
+                rawAndroidIdProvider = {
+                    providerCalledAfterPrimaryLoss = true
+                    "totally-different-android-id"
+                },
+                packageName = DeviceIdGenerator.APP_PACKAGE_ID
+            )
+            assertFalse(providerCalledAfterPrimaryLoss)
+            assertEquals(firstId, recoveredFromMirror)
+            assertEquals(firstId, primarySaved)
+
+            // 3. إذا فُقدت الطبقتان الأولى والثانية، يسترجع من الملف الاحتياطي ويعيد تعبئتهما
+            primarySaved = null
+            vaultMirrorSaved = null
+            var providerCalledAfterFileOnly = false
+            val recoveredFromFile = DeviceIdGenerator.resolveOrPersistDeviceId(
+                store = composite,
+                rawAndroidIdProvider = {
+                    providerCalledAfterFileOnly = true
+                    "another-different-android-id"
+                },
+                packageName = DeviceIdGenerator.APP_PACKAGE_ID
+            )
+            assertFalse(providerCalledAfterFileOnly)
+            assertEquals(firstId, recoveredFromFile)
+            assertEquals(firstId, primarySaved)
+            assertEquals(firstId, vaultMirrorSaved)
+        } finally {
+            tempFile.delete()
+        }
     }
 
     @Test
