@@ -266,9 +266,11 @@ class NetworkDevicesViewModel(
             return "يرجى تحديد رقم المنفذ عند اختيار فحص TCP Port"
         }
 
-        val coordsResult = DeviceGpsHelper.parseCoordinatePair(input.latitudeText, input.longitudeText)
-        if (coordsResult is CoordinateParseResult.Invalid) {
-            return coordsResult.errorMessage
+        if (!isRange) {
+            val coordsResult = DeviceGpsHelper.parseCoordinatePair(input.latitudeText, input.longitudeText)
+            if (coordsResult is CoordinateParseResult.Invalid) {
+                return coordsResult.errorMessage
+            }
         }
         return null
     }
@@ -454,7 +456,6 @@ class NetworkDevicesViewModel(
             val now = System.currentTimeMillis()
             val resolvedGroup = input.locationGroup.trim().ifEmpty { DefaultDeviceLocationGroups.MAIN_SITE }
             val encryptedPass = NetworkDeviceCredentialCipher.encrypt(appContext, input.password)
-            val parsedCoords = DeviceGpsHelper.parseCoordinatePair(input.latitudeText, input.longitudeText) as? CoordinateParseResult.Valid
 
             val candidateIps = if (onlyResponsive) {
                 parsed.ips.filter { ip ->
@@ -497,8 +498,8 @@ class NetworkDevicesViewModel(
                     lastPacketLossPercent = probed?.packetLossPercent,
                     lastErrorMessage = probed?.errorMessage.orEmpty(),
                     lastCheckedAtMillis = probed?.checkedAtMillis ?: 0L,
-                    latitude = parsedCoords?.latitude,
-                    longitude = parsedCoords?.longitude,
+                    latitude = null,
+                    longitude = null,
                     createdAtMillis = now,
                     updatedAtMillis = now
                 )

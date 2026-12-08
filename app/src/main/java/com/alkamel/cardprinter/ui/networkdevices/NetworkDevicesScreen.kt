@@ -1529,8 +1529,8 @@ private fun NetworkDeviceEditorDialog(
         username = if (enableLoginCredentials) username else "",
         password = if (enableLoginCredentials) password else "",
         notes = notes,
-        latitudeText = latitudeText,
-        longitudeText = longitudeText
+        latitudeText = if (isRangeMode) "" else latitudeText,
+        longitudeText = if (isRangeMode) "" else longitudeText
     )
 
     Dialog(
@@ -1939,52 +1939,79 @@ private fun NetworkDeviceEditorDialog(
                         shape = RoundedCornerShape(12.dp)
                     )
 
-                    // Optional GPS Coordinates Capture & Manual Editing Card
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.background,
-                        border = BorderStroke(
-                            1.dp,
-                            if (parsedCoordinates is CoordinateParseResult.Valid) StatusOnlineGreen.copy(alpha = 0.45f)
-                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                    // Optional GPS Coordinates Capture (strictly on button click, never auto-captured on open or range add)
+                    if (isRangeMode) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.background,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MyLocation,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "لا يتم التقاط GPS تلقائياً عند إضافة نطاق أجهزة؛ يمكنك تعديل كل جهاز لاحقاً وتحديد موقعه عبر GPS.",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.background,
+                            border = BorderStroke(
+                                1.dp,
+                                if (parsedCoordinates is CoordinateParseResult.Valid) StatusOnlineGreen.copy(alpha = 0.45f)
+                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Row(
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MyLocation,
-                                        contentDescription = null,
-                                        tint = if (parsedCoordinates is CoordinateParseResult.Valid) StatusOnlineGreen else SkyFabBlue,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Column {
-                                        Text(
-                                            text = "موقع الجهاز عبر GPS (اختياري)",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onSurface
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MyLocation,
+                                            contentDescription = null,
+                                            tint = if (parsedCoordinates is CoordinateParseResult.Valid) StatusOnlineGreen else SkyFabBlue,
+                                            modifier = Modifier.size(18.dp)
                                         )
-                                        Text(
-                                            text = "التقط موقعك الحالي تلقائياً أو أدخل الإحداثيات وعدّلها يدوياً في أي وقت",
-                                            fontSize = 11.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+                                        Column {
+                                            Text(
+                                                text = "موقع الجهاز عبر GPS (اختياري)",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "اضغط «تحديد موقع GPS» لالتقاط موقعك الحالي، أو أدخل الإحداثيات يدوياً",
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                     }
-                                }
 
                                 if (latitudeText.isNotBlank() || longitudeText.isNotBlank()) {
                                     IconButton(
@@ -2162,6 +2189,7 @@ private fun NetworkDeviceEditorDialog(
                                 }
                             }
                         }
+                    }
                     }
 
                     // Check Method selector
@@ -2358,10 +2386,12 @@ private fun NetworkDeviceEditorDialog(
                                 return@Button
                             }
 
-                            val coordsCheck = DeviceGpsHelper.parseCoordinatePair(form.latitudeText, form.longitudeText)
-                            if (coordsCheck is CoordinateParseResult.Invalid) {
-                                localError = coordsCheck.errorMessage
-                                return@Button
+                            if (!isRangeMode) {
+                                val coordsCheck = DeviceGpsHelper.parseCoordinatePair(form.latitudeText, form.longitudeText)
+                                if (coordsCheck is CoordinateParseResult.Invalid) {
+                                    localError = coordsCheck.errorMessage
+                                    return@Button
+                                }
                             }
 
                             if (isRangeMode) {
