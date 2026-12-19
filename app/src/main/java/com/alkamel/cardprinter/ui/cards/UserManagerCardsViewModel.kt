@@ -316,7 +316,7 @@ class UserManagerCardsViewModel(
         viewModelScope.launch {
             val session = LocalSessionHolder.activeSession.value
             var mikrotikNote = ""
-            if (session != null && session.hasConfiguredRouter) {
+            if (session != null && session.hasConfiguredRouter && !session.isOfflineMode) {
                 val remoteRes = MikrotikSyncManager.deleteCardsOnMikrotik(
                     credentials = session.toCredentials(),
                     loadType = session.loadType,
@@ -395,7 +395,7 @@ class UserManagerCardsViewModel(
         }
         viewModelScope.launch {
             val session = LocalSessionHolder.activeSession.value
-            if (session != null && session.hasConfiguredRouter) {
+            if (session != null && session.hasConfiguredRouter && !session.isOfflineMode) {
                 val pushRes = MikrotikSyncManager.pushCardsToMikrotik(
                     credentials = session.toCredentials(),
                     loadType = session.loadType,
@@ -431,7 +431,7 @@ class UserManagerCardsViewModel(
         viewModelScope.launch {
             val session = LocalSessionHolder.activeSession.value
             var mikrotikNote = ""
-            if (session != null && session.hasConfiguredRouter) {
+            if (session != null && session.hasConfiguredRouter && !session.isOfflineMode) {
                 val remoteRes = MikrotikSyncManager.deleteCardsOnMikrotik(
                     credentials = session.toCredentials(),
                     loadType = session.loadType,

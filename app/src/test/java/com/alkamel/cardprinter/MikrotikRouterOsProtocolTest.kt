@@ -7,6 +7,7 @@ import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
 import com.alkamel.cardprinter.data.local.model.NetworkLoadType
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
 import com.alkamel.cardprinter.data.mikrotik.MikrotikApiClient
+import com.alkamel.cardprinter.data.mikrotik.MikrotikAuthenticationException
 import com.alkamel.cardprinter.data.mikrotik.MikrotikCredentials
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSystemStatus
@@ -755,12 +756,16 @@ class MikrotikRouterOsProtocolTest {
                     "/ip/firewall/address-list/disable",
                     "/ip/firewall/filter/add",
                     "/ip/firewall/nat/set",
-                    "/ipv6/firewall/address-list/add"
+                    "/ipv6/firewall/address-list/add",
+                    "/import",
+                    "/system/reset-configuration",
+                    "/user/add",
+                    "/user/remove"
                 )
 
                 for (cmd in forbiddenFirewallCommands) {
                     val res = api.execute(cmd, listOf("=list=blocked", "=address=10.0.0.1"))
-                    assertTrue("Firewall command $cmd must be globally blocked", res.isFailure)
+                    assertTrue("Dangerous/Firewall command $cmd must be globally blocked", res.isFailure)
                     assertTrue(
                         "Expected SecurityException for $cmd, got: ${res.exceptionOrNull()}",
                         res.exceptionOrNull() is SecurityException
@@ -770,10 +775,21 @@ class MikrotikRouterOsProtocolTest {
                 // Reading firewall rules/lists via /print remains allowed if ever needed
                 assertTrue(api.execute("/ip/firewall/address-list/print").isSuccess)
 
-                // Zero firewall mutating commands ever sent to router
+                // Zero firewall or dangerous mutating commands ever sent to router
                 assertFalse(
                     "No firewall mutating command may ever be sent over socket: $seenCommands",
-                    seenCommands.any { it.contains("firewall") && !it.endsWith("/print") }
+                    seenCommands.any { (it.contains("firewall") || it == "/import" || it.startsWith("/user/")) && !it.endsWith("/print") }
+                )
+            }
+
+            // Wrong credentials must surface MikrotikAuthenticationException so polling halts immediately
+            val badClient = MikrotikApiClient(connectTimeoutMs = 3000, readTimeoutMs = 5000, readOnly = true)
+            badClient.use { api ->
+                val badRes = api.connectAndLogin(MikrotikCredentials("127.0.0.1", srv.port, "admin", "wrong-pass"))
+                assertTrue(badRes.isFailure)
+                assertTrue(
+                    "Expected MikrotikAuthenticationException, got: ${badRes.exceptionOrNull()}",
+                    badRes.exceptionOrNull() is MikrotikAuthenticationException
                 )
             }
         }

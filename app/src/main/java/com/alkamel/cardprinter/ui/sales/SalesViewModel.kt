@@ -183,6 +183,7 @@ class SalesViewModel(
                     !snap.isShowAllMode &&
                     snap.visibleLogs.isEmpty() &&
                     session?.hasConfiguredRouter == true &&
+                    session.isOfflineMode == false &&
                     !snap.isSyncing
                 ) {
                     hasAutoSyncedToday = true
@@ -260,6 +261,7 @@ class SalesViewModel(
             !snap.isShowAllMode &&
             snap.visibleLogs.isEmpty() &&
             session?.hasConfiguredRouter == true &&
+            session.isOfflineMode == false &&
             !snap.isSyncing
         ) {
             syncSalesFromMikrotik()
@@ -286,6 +288,7 @@ class SalesViewModel(
             snap != null &&
             snap.visibleLogs.isEmpty() &&
             session?.hasConfiguredRouter == true &&
+            session.isOfflineMode == false &&
             !snap.isSyncing
         ) {
             syncSalesFromMikrotik()

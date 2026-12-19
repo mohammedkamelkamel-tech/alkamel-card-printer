@@ -425,8 +425,7 @@ fun NetworkDevicesScreen(
         )
     }
 
-    if (deviceToDelete != null) {
-        val target = deviceToDelete!!
+    deviceToDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { deviceToDelete = null },
             title = {

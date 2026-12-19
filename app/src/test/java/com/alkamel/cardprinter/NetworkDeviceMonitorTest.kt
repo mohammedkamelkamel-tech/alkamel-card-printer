@@ -393,6 +393,7 @@ class NetworkDeviceMonitorTest {
             initialLayer = MapLayerStyle.SATELLITE
         )
         assertFalse("Map HTML must not contain cleartext http:// URLs", html.contains("http://"))
+        assertFalse("Map tile layers must not set crossOrigin: true (prevents CORS blank tiles in WebView)", html.contains("crossOrigin: true"))
         assertTrue(html.contains("https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"))
         assertTrue(html.contains("https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"))
         assertTrue(html.contains("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"))
@@ -408,5 +409,19 @@ class NetworkDeviceMonitorTest {
         assertTrue(html.contains("var INITIAL_LAT = 15.354789;"))
         assertTrue(html.contains("var INITIAL_LNG = 44.206613;"))
         assertTrue(html.contains("var INITIAL_ZOOM = 17;"))
+    }
+
+    @Test
+    fun tcpProbeAttempts_areCappedForRouterManagementPortsAndRangeScansToAvoidFirewallBlacklisting() {
+        // Management ports guarded by MikroTik anti-brute-force / PSD Address List rules must use 1 single probe
+        for (mgmtPort in listOf(22, 23, 8291, 8728, 8729)) {
+            assertEquals(1, NetworkDevicePingEngine.resolveSafeTcpProbeAttempts(mgmtPort, isRangeScan = false))
+            assertEquals(1, NetworkDevicePingEngine.resolveSafeTcpProbeAttempts(mgmtPort, isRangeScan = true))
+        }
+        // Any IP range scan uses 1 single TCP probe per host regardless of port
+        assertEquals(1, NetworkDevicePingEngine.resolveSafeTcpProbeAttempts(80, isRangeScan = true))
+        assertEquals(1, NetworkDevicePingEngine.resolveSafeTcpProbeAttempts(443, isRangeScan = true))
+        // Non-management single-device TCP check uses at most 2 paced probes
+        assertEquals(2, NetworkDevicePingEngine.resolveSafeTcpProbeAttempts(80, isRangeScan = false))
     }
 }

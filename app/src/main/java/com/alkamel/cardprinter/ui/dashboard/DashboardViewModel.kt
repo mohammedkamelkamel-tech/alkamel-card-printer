@@ -6,6 +6,7 @@ import com.alkamel.cardprinter.data.local.model.CardCountsSummary
 import com.alkamel.cardprinter.data.local.model.ComprehensiveSalesReport
 import com.alkamel.cardprinter.data.local.model.NetworkDeviceCountsSummary
 import com.alkamel.cardprinter.data.local.util.DateTimeUtils
+import com.alkamel.cardprinter.data.mikrotik.MikrotikAuthenticationException
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
 import com.alkamel.cardprinter.data.repository.CardPrinterRepository
 import com.alkamel.cardprinter.data.session.ActiveSession
@@ -64,6 +65,8 @@ class DashboardViewModel(
     private var todaySalesAutoSyncJob: Job? = null
     private var hasAutoSyncedTodaySales = false
     private var consecutiveTelemetryFailures = 0
+    private var authFailureHalted = false
+    private var lastAuthHaltedKey: String? = null
 
     init {
         viewModelScope.launch {
@@ -119,6 +122,7 @@ class DashboardViewModel(
                 if (
                     connected &&
                     session != null &&
+                    !session.isOfflineMode &&
                     session.hasConfiguredRouter &&
                     !hasAutoSyncedTodaySales &&
                     !_uiState.value.isLoadingSessions &&
@@ -152,29 +156,38 @@ class DashboardViewModel(
     }
 
     /**
-     * Periodic live polling over the persistent reusable telemetry connection while Dashboard is active.
-     * Continues attempting automatic reconnection whenever a router is configured (even after temporary
-     * network drops) and only marks disconnected after 3 consecutive real failures.
+     * Periodic read-only live polling over the persistent reusable telemetry connection while Dashboard is active.
+     * - Never polls in Offline View Mode (`isOfflineMode == true`).
+     * - Immediately halts automatic retries on RouterOS authentication refusal (`MikrotikAuthenticationException`)
+     *   so the app NEVER triggers MikroTik Firewall anti-brute-force `add-src-to-address-list` rules.
+     * - Uses clean exponential backoff (`5s -> 15s -> 30s -> 60s`) on transient transport drops.
      */
     fun startLivePolling() {
         if (livePollingJob?.isActive == true) return
         livePollingJob = viewModelScope.launch {
             while (isActive) {
                 val session = LocalSessionHolder.activeSession.value
-                if (session != null && session.hasConfiguredRouter) {
+                val credKey = session?.let { "${it.hostAddress}:${it.port}:${it.username}:${it.password.hashCode()}" }
+                if (credKey != lastAuthHaltedKey) {
+                    authFailureHalted = false
+                }
+                if (session != null && session.hasConfiguredRouter && !session.isOfflineMode && !authFailureHalted) {
                     _uiState.update { it.copy(isLiveRefreshing = true) }
                     val res = MikrotikSyncManager.fetchLiveTelemetry(session.toCredentials())
                     res.onSuccess { status ->
                         consecutiveTelemetryFailures = 0
+                        authFailureHalted = false
                         LocalSessionHolder.updateConnectionStatus(
                             isConnected = true,
                             systemStatus = status,
                             errorMessage = null
                         )
                     }.onFailure { err ->
-                        consecutiveTelemetryFailures++
                         val realErr = err.localizedMessage ?: "تعذر الاتصال بسيرفر المايكروتيك."
-                        if (consecutiveTelemetryFailures >= 3) {
+                        if (err is MikrotikAuthenticationException) {
+                            authFailureHalted = true
+                            lastAuthHaltedKey = credKey
+                            consecutiveTelemetryFailures = 3
                             LocalSessionHolder.updateConnectionStatus(
                                 isConnected = false,
                                 systemStatus = null,
@@ -182,12 +195,29 @@ class DashboardViewModel(
                                 clearSystemStatus = true
                             )
                         } else {
-                            _uiState.update { it.copy(connectionError = realErr) }
+                            consecutiveTelemetryFailures++
+                            if (consecutiveTelemetryFailures >= 3) {
+                                LocalSessionHolder.updateConnectionStatus(
+                                    isConnected = false,
+                                    systemStatus = null,
+                                    errorMessage = realErr,
+                                    clearSystemStatus = true
+                                )
+                            } else {
+                                _uiState.update { it.copy(connectionError = realErr) }
+                            }
                         }
                     }
                     _uiState.update { it.copy(isLiveRefreshing = false) }
                 }
-                val nextDelay = if (consecutiveTelemetryFailures >= 3) 7000L else 5000L
+                val nextDelay = when {
+                    authFailureHalted || session?.isOfflineMode == true -> 15_000L
+                    consecutiveTelemetryFailures <= 0 -> 5_000L
+                    consecutiveTelemetryFailures == 1 -> 10_000L
+                    consecutiveTelemetryFailures == 2 -> 20_000L
+                    consecutiveTelemetryFailures == 3 -> 30_000L
+                    else -> 60_000L
+                }
                 delay(nextDelay)
             }
         }
@@ -210,6 +240,8 @@ class DashboardViewModel(
     }
 
     fun refreshMikrotikNow() {
+        authFailureHalted = false
+        consecutiveTelemetryFailures = 0
         syncRealDataFromMikrotik()
     }
 

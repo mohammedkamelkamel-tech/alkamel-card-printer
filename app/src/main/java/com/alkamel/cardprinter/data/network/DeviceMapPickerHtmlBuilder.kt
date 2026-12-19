@@ -384,7 +384,6 @@ object DeviceMapPickerHtmlBuilder {
     osmLayer = L.tileLayer('$OSM_TILE_URL', {
       maxZoom: 19,
       maxNativeZoom: 19,
-      crossOrigin: true,
       attribution: '&copy; OpenStreetMap'
     });
     osmLayer.on('tileerror', function(err) {
@@ -407,7 +406,6 @@ object DeviceMapPickerHtmlBuilder {
     var esriImagery = L.tileLayer('$SATELLITE_TILE_URL', {
       maxZoom: 19,
       maxNativeZoom: 18,
-      crossOrigin: true,
       attribution: '&copy; Esri World Imagery'
     });
 
@@ -415,7 +413,6 @@ object DeviceMapPickerHtmlBuilder {
       maxZoom: 19,
       maxNativeZoom: 18,
       opacity: 0.85,
-      crossOrigin: true,
       attribution: ''
     });
 

@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -122,8 +123,26 @@ object NetworkDevicePingEngine {
 
     const val SLOW_LATENCY_THRESHOLD_MS = 120
     private const val DEFAULT_PING_PACKETS = 3
+    private const val RANGE_SCAN_PING_PACKETS = 2
     private const val DEFAULT_PING_TIMEOUT_SEC = 2
     private const val DEFAULT_TCP_TIMEOUT_MS = 2000
+    private const val TCP_INTER_ATTEMPT_DELAY_MS = 250L
+    private const val RANGE_SCAN_PACING_DELAY_MS = 100L
+
+    /**
+     * Router management ports commonly guarded by MikroTik Firewall anti-brute-force / PSD
+     * `add-src-to-address-list` rules (SSH, Telnet, WinBox, RouterOS API/API-SSL).
+     * Probing these ports uses a single clean TCP connect check (never rapid multi-SYN bursts).
+     */
+    val PROTECTED_ROUTER_MANAGEMENT_PORTS: Set<Int> = setOf(22, 23, 8291, 8728, 8729)
+
+    internal fun resolveSafeTcpProbeAttempts(port: Int, isRangeScan: Boolean): Int {
+        return when {
+            isRangeScan -> 1
+            port in PROTECTED_ROUTER_MANAGEMENT_PORTS -> 1
+            else -> 2
+        }
+    }
 
     private val safeHostCharsRegex = Regex("""^[A-Za-z0-9.-]+$""")
     private val ipv4NumericLookalikeRegex = Regex("""^[0-9.]+$""")
@@ -338,7 +357,8 @@ object NetworkDevicePingEngine {
 
     suspend fun checkDevice(
         context: Context,
-        device: NetworkDeviceEntity
+        device: NetworkDeviceEntity,
+        isRangeScan: Boolean = false
     ): NetworkDeviceCheckResult = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val host = device.ipAddress.trim()
@@ -372,18 +392,20 @@ object NetworkDevicePingEngine {
         }
 
         val effectivePort = device.port.takeIf { it in 1..65535 } ?: device.deviceType.defaultPort
+        val pingPackets = if (isRangeScan) RANGE_SCAN_PING_PACKETS else DEFAULT_PING_PACKETS
+        val tcpAttempts = resolveSafeTcpProbeAttempts(effectivePort, isRangeScan)
 
         when (device.checkMethod) {
-            DeviceCheckMethod.ICMP_PING -> runIcmpOrReachableCheck(device.id, host)
-            DeviceCheckMethod.TCP_PORT -> runTcpPortCheck(device.id, host, effectivePort)
+            DeviceCheckMethod.ICMP_PING -> runIcmpOrReachableCheck(device.id, host, packetCount = pingPackets)
+            DeviceCheckMethod.TCP_PORT -> runTcpPortCheck(device.id, host, effectivePort, attempts = tcpAttempts)
             DeviceCheckMethod.AUTO -> {
-                val icmpResult = runIcmpOrReachableCheck(device.id, host)
+                val icmpResult = runIcmpOrReachableCheck(device.id, host, packetCount = pingPackets)
                 if (icmpResult.status == DeviceConnectionStatus.ONLINE ||
                     icmpResult.status == DeviceConnectionStatus.SLOW
                 ) {
                     icmpResult
                 } else if (effectivePort in 1..65535) {
-                    val tcpResult = runTcpPortCheck(device.id, host, effectivePort)
+                    val tcpResult = runTcpPortCheck(device.id, host, effectivePort, attempts = tcpAttempts)
                     if (tcpResult.status != DeviceConnectionStatus.OFFLINE) {
                         tcpResult
                     } else {
@@ -401,15 +423,15 @@ object NetworkDevicePingEngine {
     suspend fun checkDevicesInParallel(
         context: Context,
         devices: List<NetworkDeviceEntity>,
-        maxConcurrency: Int = 6,
+        maxConcurrency: Int = 4,
         onDeviceChecked: suspend (NetworkDeviceCheckResult) -> Unit
     ): List<NetworkDeviceCheckResult> = coroutineScope {
         if (devices.isEmpty()) return@coroutineScope emptyList()
-        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 12))
+        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 6))
         devices.map { device ->
             async(Dispatchers.IO) {
                 semaphore.withPermit {
-                    val result = checkDevice(context, device)
+                    val result = checkDevice(context, device, isRangeScan = false)
                     onDeviceChecked(result)
                     result
                 }
@@ -423,11 +445,11 @@ object NetworkDevicePingEngine {
         deviceType: NetworkDeviceType,
         checkMethod: DeviceCheckMethod,
         port: Int,
-        maxConcurrency: Int = 8,
+        maxConcurrency: Int = 4,
         onIpChecked: suspend (IpRangeProbeResult) -> Unit
     ): List<IpRangeProbeResult> = coroutineScope {
         if (ipAddresses.isEmpty()) return@coroutineScope emptyList()
-        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 12))
+        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 6))
         ipAddresses.map { ip ->
             async(Dispatchers.IO) {
                 semaphore.withPermit {
@@ -439,9 +461,10 @@ object NetworkDevicePingEngine {
                         checkMethod = checkMethod,
                         port = port
                     )
-                    val result = checkDevice(context, probeDevice)
+                    val result = checkDevice(context, probeDevice, isRangeScan = true)
                     val probeResult = IpRangeProbeResult(ipAddress = ip, checkResult = result)
                     onIpChecked(probeResult)
+                    delay(RANGE_SCAN_PACING_DELAY_MS)
                     probeResult
                 }
             }
@@ -651,9 +674,13 @@ object NetworkDevicePingEngine {
             )
         }
 
+        val safeAttempts = attempts.coerceAtLeast(1)
         val latencies = mutableListOf<Int>()
         var lastReason = ""
-        for (i in 0 until attempts) {
+        for (i in 0 until safeAttempts) {
+            if (i > 0) {
+                runCatching { Thread.sleep(TCP_INTER_ATTEMPT_DELAY_MS) }
+            }
             val startNs = System.nanoTime()
             try {
                 Socket().use { socket ->
@@ -675,9 +702,9 @@ object NetworkDevicePingEngine {
         }
 
         val received = latencies.size
-        val loss = (((attempts - received) * 100.0) / attempts.toDouble()).roundToInt().coerceIn(0, 100)
+        val loss = (((safeAttempts - received) * 100.0) / safeAttempts.toDouble()).roundToInt().coerceIn(0, 100)
         val avgLatency = if (latencies.isNotEmpty()) latencies.average().roundToInt().coerceAtLeast(1) else null
-        val status = classifyStatus(attempts, received, avgLatency)
+        val status = classifyStatus(safeAttempts, received, avgLatency)
         val error = when (status) {
             DeviceConnectionStatus.ONLINE -> ""
             DeviceConnectionStatus.SLOW -> {
@@ -692,7 +719,7 @@ object NetworkDevicePingEngine {
             status = status,
             latencyMs = avgLatency,
             packetLossPercent = loss,
-            packetsSent = attempts,
+            packetsSent = safeAttempts,
             packetsReceived = received,
             effectiveMethod = DeviceCheckMethod.TCP_PORT,
             errorMessage = error,

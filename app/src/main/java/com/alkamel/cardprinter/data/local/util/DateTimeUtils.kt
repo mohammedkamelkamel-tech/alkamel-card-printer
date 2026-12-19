@@ -108,8 +108,9 @@ object DateTimeUtils {
         raw: String?,
         timeZone: TimeZone = TimeZone.getDefault()
     ): Long? {
-        val dateKey = canonicalDateKey(raw) ?: return null
-        val ascii = normalizeAsciiDigits(raw!!.trim())
+        val trimmed = raw?.trim() ?: return null
+        val dateKey = canonicalDateKey(trimmed) ?: return null
+        val ascii = normalizeAsciiDigits(trimmed)
         val timePart = ascii.substringAfter(' ', missingDelimiterValue = "")
             .ifBlank { ascii.substringAfter('T', missingDelimiterValue = "") }
             .trim()

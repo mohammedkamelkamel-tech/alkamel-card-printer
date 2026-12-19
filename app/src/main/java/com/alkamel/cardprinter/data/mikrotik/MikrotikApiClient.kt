@@ -37,6 +37,13 @@ data class RouterOsStreamResult(
 }
 
 /**
+ * Typed exception raised when RouterOS explicitly rejects `/login` credentials (`!trap`).
+ * Allows periodic polling loops to halt immediately instead of hammering `/login` and triggering
+ * MikroTik Firewall anti-brute-force `add-src-to-address-list` rules.
+ */
+class MikrotikAuthenticationException(message: String) : IOException(message)
+
+/**
  * Native pure-Kotlin MikroTik RouterOS Binary API Client (supports RouterOS v6 & v7,
  * including both modern plaintext /login and legacy MD5 challenge-response /login).
  *
@@ -73,9 +80,17 @@ class MikrotikApiClient(
             "/ipv6/firewall/"
         )
 
+        private val FORBIDDEN_DANGEROUS_PREFIXES = listOf(
+            "/import",
+            "/system/reset-configuration",
+            "/user/"
+        )
+
         /**
-         * Globally blocks ANY mutating command under `/ip/firewall/` (including `/ip/firewall/address-list/add`,
-         * `/set`, `/remove`, `/enable`, `/disable`) regardless of whether [readOnly] is enabled.
+         * Globally blocks ANY mutating command under `/ip/firewall/` or `/ipv6/firewall/`
+         * (including `/ip/firewall/address-list/add`, `/set`, `/remove`, `/enable`, `/disable`),
+         * as well as `/import`, `/system/reset-configuration`, and RouterOS `/user/add`, `/user/set`, `/user/remove`,
+         * regardless of whether [readOnly] is enabled.
          * This app must NEVER create, modify, or delete IP Firewall Address List entries.
          */
         fun isStrictlyForbiddenCommand(command: String): Boolean {
@@ -84,7 +99,11 @@ class MikrotikApiClient(
             val isFirewallPath = FORBIDDEN_FIREWALL_PREFIXES.any { prefix ->
                 normalized == prefix || normalized.startsWith("$prefix/") || normalized.startsWith(prefix)
             }
-            return isFirewallPath && !normalized.endsWith("/print")
+            if (isFirewallPath && !normalized.endsWith("/print")) return true
+            val isDangerousPath = FORBIDDEN_DANGEROUS_PREFIXES.any { prefix ->
+                normalized == prefix || normalized.startsWith("$prefix/") || normalized.startsWith(prefix)
+            }
+            return isDangerousPath && !normalized.endsWith("/print")
         }
 
         /**
@@ -185,7 +204,7 @@ class MikrotikApiClient(
             if (!firstRes.isSuccess) {
                 close()
                 return@withContext Result.failure(
-                    IOException("رفض المايكروتيك تسجيل الدخول: ${firstRes.trapMessage}")
+                    MikrotikAuthenticationException("رفض المايكروتيك تسجيل الدخول: ${firstRes.trapMessage}")
                 )
             }
 
@@ -203,7 +222,7 @@ class MikrotikApiClient(
                 if (!secondRes.isSuccess) {
                     close()
                     return@withContext Result.failure(
-                        IOException("فشل التحقق من بيانات الدخول على المايكروتيك: ${secondRes.trapMessage}")
+                        MikrotikAuthenticationException("فشل التحقق من بيانات الدخول على المايكروتيك: ${secondRes.trapMessage}")
                     )
                 }
             }

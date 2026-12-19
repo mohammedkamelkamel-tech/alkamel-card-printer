@@ -220,7 +220,7 @@ class ExpiredCardsViewModel(
             _uiState.update { it.copy(isDeleting = true) }
             val session = LocalSessionHolder.activeSession.value
             var mikrotikNote = ""
-            if (session != null && session.hasConfiguredRouter) {
+            if (session != null && session.hasConfiguredRouter && !session.isOfflineMode) {
                 val res = MikrotikSyncManager.deleteCardsOnMikrotik(
                     credentials = session.toCredentials(),
                     loadType = session.loadType,
@@ -278,7 +278,7 @@ class ExpiredCardsViewModel(
             _uiState.update { it.copy(isDeleting = true) }
             val session = LocalSessionHolder.activeSession.value
             var mikrotikNote = ""
-            if (session != null && session.hasConfiguredRouter) {
+            if (session != null && session.hasConfiguredRouter && !session.isOfflineMode) {
                 val res = MikrotikSyncManager.deleteCardsOnMikrotik(
                     credentials = session.toCredentials(),
                     loadType = session.loadType,
