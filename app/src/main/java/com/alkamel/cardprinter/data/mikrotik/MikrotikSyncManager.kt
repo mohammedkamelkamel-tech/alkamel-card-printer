@@ -60,7 +60,8 @@ object MikrotikSyncManager {
     private val telemetryMutex = Mutex()
     private val telemetryClient = MikrotikApiClient(
         connectTimeoutMs = 6_000,
-        readTimeoutMs = TELEMETRY_TIMEOUT_MS
+        readTimeoutMs = TELEMETRY_TIMEOUT_MS,
+        readOnly = true
     )
 
     fun closeTelemetryConnection() {
@@ -151,7 +152,7 @@ object MikrotikSyncManager {
 
     suspend fun testConnectionAndFetchStatus(credentials: MikrotikCredentials): MikrotikConnectionTestResult =
         withContext(Dispatchers.IO) {
-            val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 15000)
+            val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 15000, readOnly = true)
             try {
                 val loginResult = client.connectAndLogin(credentials)
                 if (loginResult.isFailure) {
@@ -224,7 +225,7 @@ object MikrotikSyncManager {
         onProgress: (percent: Int, label: String) -> Unit,
         onSystemStatusReady: (MikrotikSystemStatus) -> Unit = {}
     ): Result<MikrotikSyncSummary> = withContext(Dispatchers.IO) {
-        val client = MikrotikApiClient(connectTimeoutMs = 10000, readTimeoutMs = STREAM_BULK_TIMEOUT_MS)
+        val client = MikrotikApiClient(connectTimeoutMs = 10000, readTimeoutMs = STREAM_BULK_TIMEOUT_MS, readOnly = true)
         try {
             onProgress(5, "جاري الاتصال بسيرفر يوزر منجر...")
             val loginRes = client.connectAndLogin(credentials)
@@ -410,7 +411,7 @@ object MikrotikSyncManager {
         if (cleanUser.isBlank()) {
             return@withContext Result.success(emptyList())
         }
-        val client = MikrotikApiClient(connectTimeoutMs = 6000, readTimeoutMs = 30000)
+        val client = MikrotikApiClient(connectTimeoutMs = 6000, readTimeoutMs = 30000, readOnly = true)
         try {
             val loginRes = client.connectAndLogin(credentials)
             if (loginRes.isFailure) {
@@ -462,7 +463,7 @@ object MikrotikSyncManager {
     suspend fun fetchVlanInterfaceTraffics(
         credentials: MikrotikCredentials
     ): Result<List<MikrotikVlanInterfaceTraffic>> = withContext(Dispatchers.IO) {
-        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 15000)
+        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 15000, readOnly = true)
         try {
             val loginRes = client.connectAndLogin(credentials)
             if (loginRes.isFailure) {
@@ -495,7 +496,7 @@ object MikrotikSyncManager {
         targetFromDateKey: String? = null,
         targetToDateKey: String? = null
     ): Result<MikrotikLiveReportsMetrics> = withContext(Dispatchers.IO) {
-        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = STREAM_BULK_TIMEOUT_MS)
+        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = STREAM_BULK_TIMEOUT_MS, readOnly = true)
         try {
             val loginRes = client.connectAndLogin(credentials)
             if (loginRes.isFailure) {
@@ -574,7 +575,8 @@ object MikrotikSyncManager {
         if (cards.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("لا توجد كروت للإضافة."))
         }
-        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 25000)
+        // Explicit user-initiated card push to User Manager ONLY (never invoked by sync/polling/monitoring).
+        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 25000, readOnly = false)
         val pendingDbBatch = ArrayList<CardEntity>(PUSH_DB_FLUSH_BATCH_SIZE)
         try {
             val loginRes = client.connectAndLogin(credentials)
@@ -748,10 +750,15 @@ object MikrotikSyncManager {
         @Suppress("UNUSED_PARAMETER") loadType: NetworkLoadType,
         cards: List<CardEntity>
     ): Result<Int> = withContext(Dispatchers.IO) {
-        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 25000)
+        // Explicit user-initiated card deletion in User Manager ONLY (never invoked by sync/polling/monitoring).
+        val client = MikrotikApiClient(connectTimeoutMs = 8000, readTimeoutMs = 25000, readOnly = false)
         try {
             val loginRes = client.connectAndLogin(credentials)
-            if (loginRes.isFailure) return@withContext Result.failure(loginRes.exceptionOrNull()!!)
+            if (loginRes.isFailure) {
+                return@withContext Result.failure(
+                    loginRes.exceptionOrNull() ?: IOException("تعذر الاتصال بسيرفر يوزر منجر.")
+                )
+            }
             val sysStatus = fetchSystemStatusInternal(client, credentials)
             val guessedIsV7 = sysStatus.routerOsVersion.trim().startsWith("7")
             val (resolvedIsV7, _) = fetchRawProfileRecordsWithDetectedMode(client, credentials, guessedIsV7)

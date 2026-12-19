@@ -47,8 +47,11 @@ data class RouterOsStreamResult(
  */
 class MikrotikApiClient(
     private val connectTimeoutMs: Int = 8000,
-    private val readTimeoutMs: Int = 20000
+    private val readTimeoutMs: Int = 20000,
+    private val readOnly: Boolean = true
 ) : AutoCloseable {
+
+    val isReadOnly: Boolean get() = readOnly
 
     @Volatile
     private var socket: Socket? = null
@@ -61,6 +64,54 @@ class MikrotikApiClient(
     @Volatile
     var reconnectCount: Int = 0
         private set
+
+    companion object {
+        private val FORBIDDEN_FIREWALL_PREFIXES = listOf(
+            "/ip/firewall/address-list",
+            "/ipv6/firewall/address-list",
+            "/ip/firewall/",
+            "/ipv6/firewall/"
+        )
+
+        /**
+         * Globally blocks ANY mutating command under `/ip/firewall/` (including `/ip/firewall/address-list/add`,
+         * `/set`, `/remove`, `/enable`, `/disable`) regardless of whether [readOnly] is enabled.
+         * This app must NEVER create, modify, or delete IP Firewall Address List entries.
+         */
+        fun isStrictlyForbiddenCommand(command: String): Boolean {
+            val normalized = command.trim().lowercase(java.util.Locale.US)
+            if (normalized.isEmpty()) return true
+            val isFirewallPath = FORBIDDEN_FIREWALL_PREFIXES.any { prefix ->
+                normalized == prefix || normalized.startsWith("$prefix/") || normalized.startsWith(prefix)
+            }
+            return isFirewallPath && !normalized.endsWith("/print")
+        }
+
+        /**
+         * Returns true ONLY for strictly non-mutating RouterOS API read commands (`/print`).
+         * Blocks `/add`, `/set`, `/remove`, `/enable`, `/disable`, `/run`, `/reboot`, `/reset`,
+         * `/rebuild`, `/rebuild-log`, `/close-session`, `/create-and-activate-profile`, etc.
+         */
+        fun isReadOnlyCommand(command: String): Boolean {
+            val normalized = command.trim().lowercase(java.util.Locale.US)
+            if (!normalized.startsWith("/")) return false
+            return normalized.endsWith("/print")
+        }
+
+        /**
+         * Validates that [command] is permitted under the active [readOnly] policy before any byte is written.
+         * Returns null when permitted, or a clear Arabic diagnostic rejection message when blocked.
+         */
+        fun validateCommandAllowed(command: String, readOnly: Boolean): String? {
+            if (isStrictlyForbiddenCommand(command)) {
+                return "ممنوع تنفيذ أمر التعديل ($command) على جدار الحماية أو Address List من التطبيق."
+            }
+            if (readOnly && !isReadOnlyCommand(command)) {
+                return "ممنوع تنفيذ أمر كتابة أو تعديل ($command) أثناء القراءة أو المزامنة أو المراقبة (وضع القراءة فقط)."
+            }
+            return null
+        }
+    }
 
     val isOpen: Boolean
         get() = socket?.let {
@@ -179,6 +230,9 @@ class MikrotikApiClient(
         timeoutMs: Int? = null,
         autoReconnect: Boolean = true
     ): Result<RouterOsCommandResult> = withContext(Dispatchers.IO) {
+        validateCommandAllowed(command, readOnly)?.let { violation ->
+            return@withContext Result.failure(SecurityException(violation))
+        }
         val words = ArrayList<String>(1 + params.size).apply {
             add(command)
             addAll(params)
@@ -246,6 +300,9 @@ class MikrotikApiClient(
         autoReconnect: Boolean = true,
         onRecord: (index: Int, record: Map<String, String>) -> Unit
     ): Result<RouterOsStreamResult> = withContext(Dispatchers.IO) {
+        validateCommandAllowed(command, readOnly)?.let { violation ->
+            return@withContext Result.failure(SecurityException(violation))
+        }
         val words = ArrayList<String>(1 + params.size).apply {
             add(command)
             addAll(params)

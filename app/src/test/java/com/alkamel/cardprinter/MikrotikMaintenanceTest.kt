@@ -64,6 +64,7 @@ class MikrotikMaintenanceTest {
         assertFalse("Script must NOT contain invalid /y lines", MikrotikMaintenanceManager.SCRIPT_SOURCE.contains("/y"))
         assertFalse("Script must use :delay instead of /delay", MikrotikMaintenanceManager.SCRIPT_SOURCE.contains("/delay"))
         assertTrue("Script must end with /system reboot;", MikrotikMaintenanceManager.SCRIPT_SOURCE.trim().endsWith("/system reboot;"))
+        assertEquals("alkamel-maintenance", MikrotikMaintenanceManager.MAINTENANCE_COMMENT)
         assertEquals("الأوامر موجودة في الروتر", MikrotikMaintenanceManager.MSG_COMMANDS_ALREADY_EXIST)
     }
 
@@ -85,10 +86,12 @@ class MikrotikMaintenanceTest {
             assertEquals("hotspot enable", srv.schedulers[0]["name"])
             assertEquals("startup", srv.schedulers[0]["start-time"])
             assertEquals(MikrotikMaintenanceManager.SCHEDULER_ON_EVENT, srv.schedulers[0]["on-event"])
+            assertEquals(MikrotikMaintenanceManager.MAINTENANCE_COMMENT, srv.schedulers[0]["comment"])
 
             assertEquals(1, srv.scripts.size)
             assertEquals("Al-Kamel-maintenance", srv.scripts[0]["name"])
             assertEquals(MikrotikMaintenanceManager.SCRIPT_SOURCE, srv.scripts[0]["source"])
+            assertEquals(MikrotikMaintenanceManager.MAINTENANCE_COMMENT, srv.scripts[0]["comment"])
 
             val addCommandsAfterFirst = srv.seenCommands.count {
                 it == "/system/scheduler/add" || it == "/system/script/add"
@@ -182,6 +185,7 @@ class MikrotikMaintenanceTest {
             assertTrue(srv.seenCommands.contains("/system/script/set"))
             assertEquals(1, srv.scripts.size)
             assertEquals(MikrotikMaintenanceManager.SCRIPT_SOURCE, srv.scripts[0]["source"])
+            assertEquals(MikrotikMaintenanceManager.MAINTENANCE_COMMENT, srv.scripts[0]["comment"])
             assertFalse(srv.scripts[0]["source"].orEmpty().contains("/y"))
 
             // Subsequent call sees clean updated script -> returns «الأوامر موجودة في الروتر»
@@ -208,6 +212,10 @@ class MikrotikMaintenanceTest {
             assertFalse(before.schedulerExists)
             assertTrue(before.scriptExists)
             assertFalse(before.bothExist)
+            assertTrue(
+                "Presence check must be strictly read-only",
+                srv.seenCommands.all { it == "/login" || it.endsWith("/print") }
+            )
 
             val res = MikrotikMaintenanceManager.installMaintenanceCommandsOnce(creds)
             assertTrue("Expected Installed result, got: $res", res is MaintenanceInstallResult.Installed)

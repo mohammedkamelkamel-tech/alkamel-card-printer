@@ -4,6 +4,7 @@ import com.alkamel.cardprinter.data.local.entity.CardEntity
 import com.alkamel.cardprinter.data.local.entity.CardPackageEntity
 import com.alkamel.cardprinter.data.local.entity.PrintSalesLogEntity
 import com.alkamel.cardprinter.data.local.entity.effectiveOperationsCount
+import com.alkamel.cardprinter.data.local.model.NetworkLoadType
 import com.alkamel.cardprinter.data.local.model.SaleOperationType
 import com.alkamel.cardprinter.data.mikrotik.MikrotikApiClient
 import com.alkamel.cardprinter.data.mikrotik.MikrotikCredentials
@@ -660,6 +661,153 @@ class MikrotikRouterOsProtocolTest {
                 assertTrue(pastView.visibleLogs.any { it.cardUsername == "old-card-1" && it.dateKey == "2026-12-02" })
                 assertTrue(pastView.visibleLogs.any { it.cardUsername == "old-card-2" && it.dateKey == "2026-12-03" })
             }
+        }
+    }
+
+    @Test
+    fun testReadOnlyClientBlocksAllWriteCommandsAndSendsZeroMutatingBytesToRouter() = runBlocking {
+        val seenCommands = CopyOnWriteArrayList<String>()
+        val server = EmbeddedRouterOsServer(
+            expectedUser = "admin",
+            expectedPass = "pass",
+            routerOsVersion = "6.49.19 (long-term)",
+            onCommand = { seenCommands.add(it) }
+        )
+
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "pass")
+            // Default constructor MUST be readOnly = true (secure by default)
+            val client = MikrotikApiClient(connectTimeoutMs = 3000, readTimeoutMs = 5000)
+            assertTrue("MikrotikApiClient must default to readOnly = true", client.isReadOnly)
+
+            client.use { api ->
+                assertTrue(api.connectAndLogin(creds).isSuccess)
+                assertTrue(api.execute("/system/resource/print").isSuccess)
+
+                val blockedWriteCommands = listOf(
+                    "/tool/user-manager/user/add",
+                    "/tool/user-manager/user/set",
+                    "/tool/user-manager/user/remove",
+                    "/user-manager/user/add",
+                    "/user-manager/user/remove",
+                    "/ip/hotspot/disable",
+                    "/ip/hotspot/enable",
+                    "/system/script/add",
+                    "/system/script/set",
+                    "/system/script/run",
+                    "/system/scheduler/add",
+                    "/system/reboot",
+                    "/ip/firewall/address-list/add"
+                )
+
+                for (cmd in blockedWriteCommands) {
+                    val execRes = api.execute(cmd, listOf("=list=test", "=address=1.2.3.4"))
+                    assertTrue("Read-only execute() must block $cmd", execRes.isFailure)
+                    assertTrue(
+                        "Expected SecurityException for $cmd, got: ${execRes.exceptionOrNull()}",
+                        execRes.exceptionOrNull() is SecurityException
+                    )
+
+                    val streamRes = api.executeStreaming(cmd) { _, _ -> }
+                    assertTrue("Read-only executeStreaming() must block $cmd", streamRes.isFailure)
+                    assertTrue(
+                        "Expected SecurityException for streaming $cmd",
+                        streamRes.exceptionOrNull() is SecurityException
+                    )
+                }
+
+                // Zero write commands may ever reach the router socket
+                assertTrue(
+                    "Router must receive ONLY /login and /print commands, saw: $seenCommands",
+                    seenCommands.all { it == "/login" || it.endsWith("/print") }
+                )
+            }
+        }
+    }
+
+    @Test
+    fun testFirewallAddressListWritesAreGloballyBlockedEvenInWriteMode() = runBlocking {
+        val seenCommands = CopyOnWriteArrayList<String>()
+        val server = EmbeddedRouterOsServer(
+            expectedUser = "admin",
+            expectedPass = "pass",
+            routerOsVersion = "6.49.19 (long-term)",
+            onCommand = { seenCommands.add(it) }
+        )
+
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "pass")
+            val writeClient = MikrotikApiClient(
+                connectTimeoutMs = 3000,
+                readTimeoutMs = 5000,
+                readOnly = false
+            )
+            assertFalse(writeClient.isReadOnly)
+
+            writeClient.use { api ->
+                assertTrue(api.connectAndLogin(creds).isSuccess)
+
+                val forbiddenFirewallCommands = listOf(
+                    "/ip/firewall/address-list/add",
+                    "/ip/firewall/address-list/set",
+                    "/ip/firewall/address-list/remove",
+                    "/ip/firewall/address-list/enable",
+                    "/ip/firewall/address-list/disable",
+                    "/ip/firewall/filter/add",
+                    "/ip/firewall/nat/set",
+                    "/ipv6/firewall/address-list/add"
+                )
+
+                for (cmd in forbiddenFirewallCommands) {
+                    val res = api.execute(cmd, listOf("=list=blocked", "=address=10.0.0.1"))
+                    assertTrue("Firewall command $cmd must be globally blocked", res.isFailure)
+                    assertTrue(
+                        "Expected SecurityException for $cmd, got: ${res.exceptionOrNull()}",
+                        res.exceptionOrNull() is SecurityException
+                    )
+                }
+
+                // Reading firewall rules/lists via /print remains allowed if ever needed
+                assertTrue(api.execute("/ip/firewall/address-list/print").isSuccess)
+
+                // Zero firewall mutating commands ever sent to router
+                assertFalse(
+                    "No firewall mutating command may ever be sent over socket: $seenCommands",
+                    seenCommands.any { it.contains("firewall") && !it.endsWith("/print") }
+                )
+            }
+        }
+    }
+
+    @Test
+    fun testLiveTelemetryAndSalesSyncEmitStrictlyReadOnlyCommands() = runBlocking {
+        val seenCommands = CopyOnWriteArrayList<String>()
+        val server = EmbeddedRouterOsServer(
+            expectedUser = "admin",
+            expectedPass = "pass",
+            routerOsVersion = "6.49.19 (long-term)",
+            cpuLoad = 15,
+            hotspotActiveCount = 5,
+            onCommand = { seenCommands.add(it) }
+        )
+
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "pass")
+            assertTrue(MikrotikSyncManager.testConnectionAndFetchStatus(creds).isConnected)
+            assertTrue(MikrotikSyncManager.fetchLiveTelemetry(creds).isSuccess)
+            assertTrue(MikrotikSyncManager.fetchVlanInterfaceTraffics(creds).isSuccess)
+            assertTrue(
+                MikrotikSyncManager.fetchLiveReportsMetrics(
+                    credentials = creds,
+                    loadType = NetworkLoadType.LOAD_USER_MANAGER
+                ).isSuccess
+            )
+
+            assertTrue("Expected at least one /print command", seenCommands.any { it.endsWith("/print") })
+            assertTrue(
+                "Polling/sync/monitoring must NEVER send mutating commands, saw: $seenCommands",
+                seenCommands.all { it == "/login" || it.endsWith("/print") }
+            )
         }
     }
 

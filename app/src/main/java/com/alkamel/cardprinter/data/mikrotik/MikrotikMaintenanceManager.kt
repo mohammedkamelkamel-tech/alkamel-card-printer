@@ -76,6 +76,7 @@ object MikrotikMaintenanceManager {
             ":delay 20s;\n" +
             "/system reboot;"
 
+    const val MAINTENANCE_COMMENT = "alkamel-maintenance"
     const val MSG_COMMANDS_ALREADY_EXIST = "الأوامر موجودة في الروتر"
 
     private const val CONNECT_TIMEOUT_MS = 8_000
@@ -110,7 +111,8 @@ object MikrotikMaintenanceManager {
         }
         val client = MikrotikApiClient(
             connectTimeoutMs = CONNECT_TIMEOUT_MS,
-            readTimeoutMs = COMMAND_TIMEOUT_MS
+            readTimeoutMs = COMMAND_TIMEOUT_MS,
+            readOnly = true
         )
         try {
             val loginRes = client.connectAndLogin(credentials)
@@ -144,7 +146,8 @@ object MikrotikMaintenanceManager {
         }
         val client = MikrotikApiClient(
             connectTimeoutMs = CONNECT_TIMEOUT_MS,
-            readTimeoutMs = COMMAND_TIMEOUT_MS
+            readTimeoutMs = COMMAND_TIMEOUT_MS,
+            readOnly = false
         )
         try {
             onStatusStep("جارٍ الاتصال براوتر المايكروتيك...")
@@ -180,7 +183,8 @@ object MikrotikMaintenanceManager {
                     params = listOf(
                         "=name=$SCHEDULER_NAME",
                         "=start-time=$SCHEDULER_START_TIME",
-                        "=on-event=$SCHEDULER_ON_EVENT"
+                        "=on-event=$SCHEDULER_ON_EVENT",
+                        "=comment=$MAINTENANCE_COMMENT"
                     ),
                     timeoutMs = COMMAND_TIMEOUT_MS
                 )
@@ -197,13 +201,15 @@ object MikrotikMaintenanceManager {
                 addedScheduler = true
             }
 
+            val initialScriptId = initialPresence.scriptId
             if (!initialPresence.scriptExists) {
                 onStatusStep("جارٍ إضافة سكربت الصيانة ($SCRIPT_NAME)...")
                 val addScriptRes = client.execute(
                     command = "/system/script/add",
                     params = listOf(
                         "=name=$SCRIPT_NAME",
-                        "=source=$SCRIPT_SOURCE"
+                        "=source=$SCRIPT_SOURCE",
+                        "=comment=$MAINTENANCE_COMMENT"
                     ),
                     timeoutMs = COMMAND_TIMEOUT_MS
                 )
@@ -218,13 +224,14 @@ object MikrotikMaintenanceManager {
                     )
                 }
                 addedScript = true
-            } else if (initialPresence.scriptNeedsUpgrade && !initialPresence.scriptId.isNullOrBlank()) {
+            } else if (initialPresence.scriptNeedsUpgrade && !initialScriptId.isNullOrBlank()) {
                 onStatusStep("جارٍ تحديث سكربت الصيانة ($SCRIPT_NAME) وإزالة أسطر /y القديمة...")
                 val updateScriptRes = client.execute(
                     command = "/system/script/set",
                     params = listOf(
-                        "=.id=${initialPresence.scriptId}",
-                        "=source=$SCRIPT_SOURCE"
+                        "=.id=$initialScriptId",
+                        "=source=$SCRIPT_SOURCE",
+                        "=comment=$MAINTENANCE_COMMENT"
                     ),
                     timeoutMs = COMMAND_TIMEOUT_MS
                 )
@@ -298,7 +305,8 @@ object MikrotikMaintenanceManager {
         }
         val client = MikrotikApiClient(
             connectTimeoutMs = CONNECT_TIMEOUT_MS,
-            readTimeoutMs = COMMAND_TIMEOUT_MS
+            readTimeoutMs = COMMAND_TIMEOUT_MS,
+            readOnly = false
         )
         try {
             onStatusStep("جارٍ الاتصال براوتر المايكروتيك...")
@@ -324,7 +332,8 @@ object MikrotikMaintenanceManager {
                     params = listOf(
                         "=name=$SCHEDULER_NAME",
                         "=start-time=$SCHEDULER_START_TIME",
-                        "=on-event=$SCHEDULER_ON_EVENT"
+                        "=on-event=$SCHEDULER_ON_EVENT",
+                        "=comment=$MAINTENANCE_COMMENT"
                     ),
                     timeoutMs = COMMAND_TIMEOUT_MS
                 ).getOrElse { err ->
@@ -340,13 +349,15 @@ object MikrotikMaintenanceManager {
                 autoInstalled = true
             }
 
+            val currentScriptId = presence.scriptId
             if (!presence.scriptExists) {
                 onStatusStep("جارٍ تهيئة سكربت الصيانة ($SCRIPT_NAME) قبل التشغيل...")
                 val scriptRes = client.execute(
                     command = "/system/script/add",
                     params = listOf(
                         "=name=$SCRIPT_NAME",
-                        "=source=$SCRIPT_SOURCE"
+                        "=source=$SCRIPT_SOURCE",
+                        "=comment=$MAINTENANCE_COMMENT"
                     ),
                     timeoutMs = COMMAND_TIMEOUT_MS
                 ).getOrElse { err ->
@@ -360,13 +371,14 @@ object MikrotikMaintenanceManager {
                     )
                 }
                 autoInstalled = true
-            } else if (presence.scriptNeedsUpgrade && !presence.scriptId.isNullOrBlank()) {
+            } else if (presence.scriptNeedsUpgrade && !currentScriptId.isNullOrBlank()) {
                 onStatusStep("جارٍ تحديث سكربت الصيانة ($SCRIPT_NAME) على الراوتر قبل التنفيذ...")
                 val setRes = client.execute(
                     command = "/system/script/set",
                     params = listOf(
-                        "=.id=${presence.scriptId}",
-                        "=source=$SCRIPT_SOURCE"
+                        "=.id=$currentScriptId",
+                        "=source=$SCRIPT_SOURCE",
+                        "=comment=$MAINTENANCE_COMMENT"
                     ),
                     timeoutMs = COMMAND_TIMEOUT_MS
                 ).getOrElse { err ->
