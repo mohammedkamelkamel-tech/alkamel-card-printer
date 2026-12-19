@@ -12,9 +12,11 @@ import com.alkamel.cardprinter.data.network.DeviceMapPickerHtmlBuilder
 import com.alkamel.cardprinter.data.network.IpRangeParseResult
 import com.alkamel.cardprinter.data.network.MapLayerStyle
 import com.alkamel.cardprinter.data.network.NetworkDeviceBackupCodec
+import com.alkamel.cardprinter.data.network.NetworkDeviceCheckResult
 import com.alkamel.cardprinter.data.network.NetworkDeviceCredentialCipher
 import com.alkamel.cardprinter.data.network.NetworkDevicePingEngine
 import com.alkamel.cardprinter.data.network.PingOutputParser
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -423,5 +425,178 @@ class NetworkDeviceMonitorTest {
         assertEquals(1, NetworkDevicePingEngine.resolveSafeTcpProbeAttempts(443, isRangeScan = true))
         // Non-management single-device TCP check uses at most 2 paced probes
         assertEquals(2, NetworkDevicePingEngine.resolveSafeTcpProbeAttempts(80, isRangeScan = false))
+    }
+
+    @Test
+    fun fullIpRangeImport_addsAll148AddressesOnlineOfflineAndUncheckedWithoutDuplicates() {
+        val parsed = NetworkDevicePingEngine.parseIpRange("200.0.0.3-200.0.0.150")
+        assertTrue(parsed is IpRangeParseResult.Valid)
+        parsed as IpRangeParseResult.Valid
+        assertEquals(148, parsed.ips.size)
+        assertEquals("200.0.0.3", parsed.ips.first())
+        assertEquals("200.0.0.150", parsed.ips.last())
+
+        // 1. Fresh import with default behavior (onlyResponsive = false) adds ALL 148 addresses
+        val fullPlan = NetworkDevicePingEngine.buildRangeImportPlan(
+            parsedIps = parsed.ips,
+            existingIps = emptySet(),
+            namePrefix = "Sector",
+            deviceType = NetworkDeviceType.ACCESS_POINT,
+            manufacturer = "Ubiquiti",
+            locationGroup = DefaultDeviceLocationGroups.MAIN_SITE,
+            deviceNumber = "",
+            checkMethod = DeviceCheckMethod.AUTO,
+            port = 80,
+            username = "",
+            encryptedPassword = "",
+            notes = ""
+        )
+        assertEquals(148, fullPlan.totalInRange)
+        assertEquals(148, fullPlan.entitiesToInsert.size)
+        assertEquals(0, fullPlan.skippedExistingCount)
+        assertEquals("200.0.0.3", fullPlan.entitiesToInsert.first().ipAddress)
+        assertEquals("200.0.0.150", fullPlan.entitiesToInsert.last().ipAddress)
+        assertTrue(fullPlan.entitiesToInsert.all { it.lastStatus == DeviceConnectionStatus.UNCHECKED })
+
+        // 2. Mixed online/offline/slow/unchecked scan results + 2 existing IPs:
+        //    keeps ALL offline & unchecked hosts, skips ONLY the 2 already-existing IPs
+        val scannedMap = mapOf(
+            "200.0.0.3" to NetworkDeviceCheckResult(
+                deviceId = 0L,
+                status = DeviceConnectionStatus.ONLINE,
+                latencyMs = 4,
+                packetLossPercent = 0,
+                packetsSent = 2,
+                packetsReceived = 2,
+                effectiveMethod = DeviceCheckMethod.ICMP_PING
+            ),
+            "200.0.0.4" to NetworkDeviceCheckResult(
+                deviceId = 0L,
+                status = DeviceConnectionStatus.OFFLINE,
+                latencyMs = null,
+                packetLossPercent = 100,
+                packetsSent = 2,
+                packetsReceived = 0,
+                effectiveMethod = DeviceCheckMethod.ICMP_PING,
+                errorMessage = "لا توجد استجابة"
+            ),
+            "200.0.0.20" to NetworkDeviceCheckResult(
+                deviceId = 0L,
+                status = DeviceConnectionStatus.SLOW,
+                latencyMs = 155,
+                packetLossPercent = 0,
+                packetsSent = 2,
+                packetsReceived = 2,
+                effectiveMethod = DeviceCheckMethod.ICMP_PING
+            ),
+            "200.0.0.102" to NetworkDeviceCheckResult(
+                deviceId = 0L,
+                status = DeviceConnectionStatus.OFFLINE,
+                latencyMs = null,
+                packetLossPercent = 100,
+                packetsSent = 2,
+                packetsReceived = 0,
+                effectiveMethod = DeviceCheckMethod.ICMP_PING
+            )
+        )
+
+        val dedupPlan = NetworkDevicePingEngine.buildRangeImportPlan(
+            parsedIps = parsed.ips,
+            existingIps = setOf("200.0.0.10", "200.0.0.100"),
+            namePrefix = "",
+            deviceType = NetworkDeviceType.NANOSTATION,
+            manufacturer = "",
+            locationGroup = DefaultDeviceLocationGroups.DISTRIBUTION_POINTS,
+            deviceNumber = "",
+            checkMethod = DeviceCheckMethod.ICMP_PING,
+            port = 80,
+            username = "",
+            encryptedPassword = "",
+            notes = "",
+            scannedResultsByIp = scannedMap
+        )
+        assertEquals(146, dedupPlan.entitiesToInsert.size)
+        assertEquals(2, dedupPlan.skippedExistingCount)
+        assertFalse(dedupPlan.entitiesToInsert.any { it.ipAddress == "200.0.0.10" || it.ipAddress == "200.0.0.100" })
+        assertEquals(DeviceConnectionStatus.ONLINE, dedupPlan.entitiesToInsert.first { it.ipAddress == "200.0.0.3" }.lastStatus)
+        assertEquals(DeviceConnectionStatus.OFFLINE, dedupPlan.entitiesToInsert.first { it.ipAddress == "200.0.0.4" }.lastStatus)
+        assertEquals(DeviceConnectionStatus.SLOW, dedupPlan.entitiesToInsert.first { it.ipAddress == "200.0.0.20" }.lastStatus)
+        assertEquals(DeviceConnectionStatus.OFFLINE, dedupPlan.entitiesToInsert.first { it.ipAddress == "200.0.0.102" }.lastStatus)
+        assertEquals(DeviceConnectionStatus.UNCHECKED, dedupPlan.entitiesToInsert.first { it.ipAddress == "200.0.0.150" }.lastStatus)
+    }
+
+    @Test
+    fun ipv4NumericConversionAndDisplaySort_ordersStrictlyByLongValueFromLowestToHighest() {
+        // Unsigned 32-bit Long conversion for first octet >= 128 (200.0.0.x must stay positive and ascending)
+        val ip3 = NetworkDevicePingEngine.ipv4ToLongOrNull("200.0.0.3")
+        val ip20 = NetworkDevicePingEngine.ipv4ToLongOrNull("200.0.0.20")
+        val ip102 = NetworkDevicePingEngine.ipv4ToLongOrNull("200.0.0.102")
+        val ip150 = NetworkDevicePingEngine.ipv4ToLongOrNull("200.0.0.150")
+        assertEquals(3355443203L, ip3)
+        assertEquals(3355443220L, ip20)
+        assertEquals(3355443302L, ip102)
+        assertEquals(3355443350L, ip150)
+        assertNull(NetworkDevicePingEngine.ipv4ToLongOrNull("mikrotik-core.local"))
+
+        val scrambledDevices = listOf(
+            NetworkDeviceEntity(id = 1L, name = "AP-200.0.0.103", ipAddress = "200.0.0.103", lastStatus = DeviceConnectionStatus.OFFLINE),
+            NetworkDeviceEntity(id = 2L, name = "AP-200.0.0.102", ipAddress = "200.0.0.102", lastStatus = DeviceConnectionStatus.ONLINE),
+            NetworkDeviceEntity(id = 3L, name = "Core", ipAddress = "mikrotik-core.local", lastStatus = DeviceConnectionStatus.ONLINE),
+            NetworkDeviceEntity(id = 4L, name = "AP-200.0.0.20", ipAddress = "200.0.0.20", lastStatus = DeviceConnectionStatus.SLOW),
+            NetworkDeviceEntity(id = 5L, name = "AP-200.0.0.150", ipAddress = "200.0.0.150", lastStatus = DeviceConnectionStatus.UNCHECKED),
+            NetworkDeviceEntity(id = 6L, name = "AP-200.0.0.4", ipAddress = "200.0.0.4", lastStatus = DeviceConnectionStatus.ONLINE),
+            NetworkDeviceEntity(id = 7L, name = "AP-200.0.0.3", ipAddress = "200.0.0.3", lastStatus = DeviceConnectionStatus.ONLINE),
+            NetworkDeviceEntity(id = 8L, name = "AP-200.0.0.10", ipAddress = "200.0.0.10", lastStatus = DeviceConnectionStatus.OFFLINE),
+            NetworkDeviceEntity(id = 9L, name = "AP-200.0.0.9", ipAddress = "200.0.0.9", lastStatus = DeviceConnectionStatus.ONLINE)
+        )
+
+        val sortedIps = NetworkDevicePingEngine.sortDevicesByNumericIp(scrambledDevices).map { it.ipAddress }
+        assertEquals(
+            listOf(
+                "200.0.0.3",
+                "200.0.0.4",
+                "200.0.0.9",
+                "200.0.0.10",
+                "200.0.0.20",
+                "200.0.0.102",
+                "200.0.0.103",
+                "200.0.0.150",
+                "mikrotik-core.local"
+            ),
+            sortedIps
+        )
+    }
+
+    @Test
+    fun sequentialDeviceScan_executesStrictlyOneByOneFromLowestToHighestIpv4() = runBlocking {
+        val scrambledDevices = listOf(
+            NetworkDeviceEntity(id = 6L, name = "AP-150", ipAddress = "200.0.0.150"),
+            NetworkDeviceEntity(id = 4L, name = "AP-102", ipAddress = "200.0.0.102"),
+            NetworkDeviceEntity(id = 2L, name = "AP-4", ipAddress = "200.0.0.4"),
+            NetworkDeviceEntity(id = 3L, name = "AP-20", ipAddress = "200.0.0.20"),
+            NetworkDeviceEntity(id = 1L, name = "AP-3", ipAddress = "200.0.0.3"),
+            NetworkDeviceEntity(id = 5L, name = "AP-103", ipAddress = "200.0.0.103")
+        )
+
+        val startedOrder = mutableListOf<String>()
+        val completedOrder = mutableListOf<String>()
+
+        NetworkDevicePingEngine.runDevicesInNumericOrder(
+            devices = scrambledDevices,
+            onDeviceStart = { device -> startedOrder.add(device.ipAddress) },
+            checker = { device -> device.ipAddress },
+            onDeviceChecked = { ip -> completedOrder.add(ip) }
+        )
+
+        val expectedOrder = listOf(
+            "200.0.0.3",
+            "200.0.0.4",
+            "200.0.0.20",
+            "200.0.0.102",
+            "200.0.0.103",
+            "200.0.0.150"
+        )
+        assertEquals(expectedOrder, startedOrder)
+        assertEquals(expectedOrder, completedOrder)
     }
 }

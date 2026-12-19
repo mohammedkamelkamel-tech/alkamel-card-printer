@@ -345,6 +345,40 @@ class CardPrinterRepository(private val database: AlkamelDatabase) {
         networkDeviceDao.upsertDevice(device)
     }
 
+    suspend fun saveRangeDevicesWithLogs(
+        devices: List<NetworkDeviceEntity>,
+        probeResultsByIp: Map<String, com.alkamel.cardprinter.data.network.NetworkDeviceCheckResult> = emptyMap()
+    ): Result<Int> = safeDbCall {
+        if (devices.isEmpty()) return@safeDbCall 0
+        database.withTransaction {
+            val insertedIds = networkDeviceDao.upsertDevices(devices)
+            var savedCount = 0
+            devices.forEachIndexed { index, device ->
+                val savedId = insertedIds.getOrNull(index) ?: 0L
+                if (savedId > 0L) {
+                    savedCount++
+                    val probed = probeResultsByIp[device.ipAddress.trim()]
+                    if (probed != null) {
+                        networkDeviceDao.insertPingLog(
+                            NetworkDevicePingLogEntity(
+                                deviceId = savedId,
+                                status = probed.status,
+                                latencyMs = probed.latencyMs,
+                                packetLossPercent = probed.packetLossPercent,
+                                packetsSent = probed.packetsSent,
+                                packetsReceived = probed.packetsReceived,
+                                checkMethod = probed.effectiveMethod,
+                                errorMessage = probed.errorMessage,
+                                checkedAtMillis = probed.checkedAtMillis
+                            )
+                        )
+                    }
+                }
+            }
+            savedCount
+        }
+    }
+
     suspend fun deleteNetworkDevice(device: NetworkDeviceEntity): Result<Unit> = safeDbCall {
         networkDeviceDao.deleteDevice(device)
     }

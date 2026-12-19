@@ -61,6 +61,9 @@ interface NetworkDeviceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDevice(device: NetworkDeviceEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDevices(devices: List<NetworkDeviceEntity>): List<Long>
+
     @Delete
     suspend fun deleteDevice(device: NetworkDeviceEntity)
 

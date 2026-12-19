@@ -74,11 +74,17 @@ data class RangeScanUiState(
             it.status == DeviceConnectionStatus.ONLINE || it.status == DeviceConnectionStatus.SLOW
         }
 
+    val offlineCount: Int
+        get() = items.count { it.status == DeviceConnectionStatus.OFFLINE }
+
     val newResponsiveCount: Int
         get() = items.count {
             !it.alreadyExists &&
                 (it.status == DeviceConnectionStatus.ONLINE || it.status == DeviceConnectionStatus.SLOW)
         }
+
+    val newAllCount: Int
+        get() = items.count { !it.alreadyExists }
 }
 
 data class NetworkDevicesUiState(
@@ -151,8 +157,9 @@ class NetworkDevicesViewModel(
             .filter { it.isNotEmpty() }
             .distinct()
 
+        val sortedDevices = NetworkDevicePingEngine.sortDevicesByNumericIp(devices)
         val query = filters.searchQuery.trim().lowercase()
-        val filtered = devices.filter { device ->
+        val filtered = sortedDevices.filter { device ->
             val matchesStatus = filters.selectedStatus == null || device.lastStatus == filters.selectedStatus
             val matchesGroup = filters.selectedGroup == null ||
                 device.locationGroup.equals(filters.selectedGroup, ignoreCase = true)
@@ -169,7 +176,7 @@ class NetworkDevicesViewModel(
         }
 
         NetworkDevicesUiState(
-            allDevices = devices,
+            allDevices = sortedDevices,
             filteredDevices = filtered,
             summary = summary,
             availableGroups = mergedGroups,
@@ -314,17 +321,16 @@ class NetworkDevicesViewModel(
                 isComplete = false
             )
 
-            val ipOrder = validRange.ips.withIndex().associate { it.value to it.index }
-            val collected = linkedMapOf<String, RangeScanItem>()
+            val orderedIps = NetworkDevicePingEngine.sortIpsNumeric(validRange.ips)
+            val collected = ArrayList<RangeScanItem>(orderedIps.size)
 
             try {
-                NetworkDevicePingEngine.scanIpRangeInParallel(
+                NetworkDevicePingEngine.scanIpRangeSequentially(
                     context = appContext,
-                    ipAddresses = validRange.ips,
+                    ipAddresses = orderedIps,
                     deviceType = input.deviceType,
                     checkMethod = input.checkMethod,
-                    port = resolvedPort,
-                    maxConcurrency = 8
+                    port = resolvedPort
                 ) { probe ->
                     val item = RangeScanItem(
                         ipAddress = probe.ipAddress,
@@ -334,16 +340,12 @@ class NetworkDevicesViewModel(
                         alreadyExists = probe.ipAddress.lowercase() in existingIps,
                         checkResult = probe.checkResult
                     )
-                    synchronized(collected) {
-                        collected[probe.ipAddress] = item
-                    }
-                    val sortedList = synchronized(collected) {
-                        collected.values.sortedBy { ipOrder[it.ipAddress] ?: Int.MAX_VALUE }
-                    }
+                    collected.add(item)
+                    val snapshot = collected.toList()
                     _rangeScanState.update { state ->
                         state.copy(
-                            scannedCount = sortedList.size,
-                            items = sortedList
+                            scannedCount = snapshot.size,
+                            items = snapshot
                         )
                     }
                 }
@@ -365,7 +367,7 @@ class NetworkDevicesViewModel(
 
     fun saveRangeDevices(
         input: NetworkDeviceFormInput,
-        onlyResponsive: Boolean,
+        onlyResponsive: Boolean = false,
         onSaved: () -> Unit
     ) {
         val validationError = validateForm(input, allowRange = true)
@@ -393,28 +395,27 @@ class NetworkDevicesViewModel(
                 .map { it.ipAddress.trim().lowercase() }
                 .toSet()
 
+            val orderedIps = NetworkDevicePingEngine.sortIpsNumeric(parsed.ips)
             val currentScan = _rangeScanState.value
-            val scanMap: Map<String, RangeScanItem> = if (currentScan.rangeKey == rangeKey && currentScan.isComplete) {
-                currentScan.items.associateBy { it.ipAddress }
+            val scanMap: Map<String, NetworkDeviceCheckResult> = if (currentScan.rangeKey == rangeKey && currentScan.isComplete) {
+                currentScan.items.associate { it.ipAddress to it.checkResult }
             } else if (onlyResponsive) {
-                // Run real parallel scan first so only responding devices are added
+                // Sequential scan from lowest IPv4 to highest when user explicitly selects responsive-only mode
                 _rangeScanState.value = RangeScanUiState(
                     rangeKey = rangeKey,
                     isScanning = true,
                     isSaving = true,
                     scannedCount = 0,
-                    totalCount = parsed.ips.size
+                    totalCount = orderedIps.size
                 )
-                val ipOrder = parsed.ips.withIndex().associate { it.value to it.index }
-                val collected = linkedMapOf<String, RangeScanItem>()
+                val collected = ArrayList<RangeScanItem>(orderedIps.size)
                 try {
-                    NetworkDevicePingEngine.scanIpRangeInParallel(
+                    NetworkDevicePingEngine.scanIpRangeSequentially(
                         context = appContext,
-                        ipAddresses = parsed.ips,
+                        ipAddresses = orderedIps,
                         deviceType = input.deviceType,
                         checkMethod = input.checkMethod,
-                        port = resolvedPort,
-                        maxConcurrency = 8
+                        port = resolvedPort
                     ) { probe ->
                         val item = RangeScanItem(
                             ipAddress = probe.ipAddress,
@@ -424,28 +425,24 @@ class NetworkDevicesViewModel(
                             alreadyExists = probe.ipAddress.lowercase() in existingIps,
                             checkResult = probe.checkResult
                         )
-                        synchronized(collected) {
-                            collected[probe.ipAddress] = item
-                        }
-                        val sortedList = synchronized(collected) {
-                            collected.values.sortedBy { ipOrder[it.ipAddress] ?: Int.MAX_VALUE }
-                        }
+                        collected.add(item)
+                        val snapshot = collected.toList()
                         _rangeScanState.update { state ->
                             state.copy(
-                                scannedCount = sortedList.size,
-                                items = sortedList
+                                scannedCount = snapshot.size,
+                                items = snapshot
                             )
                         }
                     }
                     _rangeScanState.update { it.copy(isScanning = false, isComplete = true) }
-                    collected.toMap()
+                    collected.associate { it.ipAddress to it.checkResult }
                 } catch (e: CancellationException) {
                     _rangeScanState.update { it.copy(isScanning = false, isSaving = false) }
                     throw e
                 }
             } else {
                 if (currentScan.rangeKey == rangeKey) {
-                    currentScan.items.associateBy { it.ipAddress }
+                    currentScan.items.associate { it.ipAddress to it.checkResult }
                 } else {
                     emptyMap()
                 }
@@ -457,78 +454,49 @@ class NetworkDevicesViewModel(
             val resolvedGroup = input.locationGroup.trim().ifEmpty { DefaultDeviceLocationGroups.MAIN_SITE }
             val encryptedPass = NetworkDeviceCredentialCipher.encrypt(appContext, input.password)
 
-            val candidateIps = if (onlyResponsive) {
-                parsed.ips.filter { ip ->
-                    val status = scanMap[ip]?.status
-                    status == DeviceConnectionStatus.ONLINE || status == DeviceConnectionStatus.SLOW
-                }
+            val importPlan = NetworkDevicePingEngine.buildRangeImportPlan(
+                parsedIps = orderedIps,
+                existingIps = existingIps,
+                namePrefix = input.name,
+                deviceType = input.deviceType,
+                manufacturer = input.manufacturer,
+                locationGroup = resolvedGroup,
+                deviceNumber = input.deviceNumber,
+                checkMethod = input.checkMethod,
+                port = resolvedPort,
+                username = input.username,
+                encryptedPassword = encryptedPass,
+                notes = input.notes,
+                scannedResultsByIp = scanMap,
+                onlyResponsive = onlyResponsive,
+                nowMillis = now
+            )
+
+            val saveRes = if (importPlan.entitiesToInsert.isNotEmpty()) {
+                repository.saveRangeDevicesWithLogs(
+                    devices = importPlan.entitiesToInsert,
+                    probeResultsByIp = scanMap
+                )
             } else {
-                parsed.ips
+                Result.success(0)
             }
 
-            var addedCount = 0
-            var skippedExistingCount = 0
-
-            for (ip in candidateIps) {
-                if (ip.lowercase() in existingIps) {
-                    skippedExistingCount++
-                    continue
-                }
-                val probed = scanMap[ip]?.checkResult
-                val autoName = NetworkDevicePingEngine.buildAutoDeviceName(
-                    prefix = input.name,
-                    deviceType = input.deviceType,
-                    ipAddress = ip
-                )
-                val entity = NetworkDeviceEntity(
-                    name = autoName,
-                    ipAddress = ip,
-                    macAddress = "",
-                    deviceType = input.deviceType,
-                    manufacturer = input.manufacturer.trim(),
-                    locationGroup = resolvedGroup,
-                    deviceNumber = input.deviceNumber.trim(),
-                    checkMethod = input.checkMethod,
-                    port = resolvedPort,
-                    username = input.username.trim(),
-                    encryptedPassword = encryptedPass,
-                    notes = input.notes.trim(),
-                    lastStatus = probed?.status ?: DeviceConnectionStatus.UNCHECKED,
-                    lastLatencyMs = probed?.latencyMs,
-                    lastPacketLossPercent = probed?.packetLossPercent,
-                    lastErrorMessage = probed?.errorMessage.orEmpty(),
-                    lastCheckedAtMillis = probed?.checkedAtMillis ?: 0L,
-                    latitude = null,
-                    longitude = null,
-                    createdAtMillis = now,
-                    updatedAtMillis = now
-                )
-                val saveRes = repository.saveNetworkDevice(entity)
-                val savedId = saveRes.getOrNull()
-                if (savedId != null && savedId > 0L) {
-                    addedCount++
-                    if (probed != null) {
-                        repository.recordNetworkDevicePingResult(
-                            deviceId = savedId,
-                            status = probed.status,
-                            latencyMs = probed.latencyMs,
-                            packetLossPercent = probed.packetLossPercent,
-                            packetsSent = probed.packetsSent,
-                            packetsReceived = probed.packetsReceived,
-                            checkMethod = probed.effectiveMethod,
-                            errorMessage = probed.errorMessage,
-                            checkedAtMillis = probed.checkedAtMillis
-                        )
-                    }
-                }
-            }
+            val addedCount = saveRes.getOrDefault(0)
+            val skippedExistingCount = importPlan.skippedExistingCount
 
             _rangeScanState.update { it.copy(isSaving = false) }
+
+            if (saveRes.isFailure) {
+                _rangeScanState.update {
+                    it.copy(errorMessage = "تعذر حفظ أجهزة النطاق في قاعدة البيانات المحلية")
+                }
+                return@launch
+            }
 
             when {
                 addedCount > 0 && skippedExistingCount > 0 -> {
                     setFeedback(
-                        "تمت إضافة $addedCount جهاز من النطاق (وتم تخطي $skippedExistingCount موجودة مسبقاً دون تكرار)",
+                        "تمت إضافة $addedCount عنوان من النطاق بالكامل (وتم تخطي $skippedExistingCount موجودة مسبقاً دون تكرار)",
                         isError = false
                     )
                     resetRangeScan()
@@ -537,7 +505,7 @@ class NetworkDevicesViewModel(
                 addedCount > 0 -> {
                     setFeedback(
                         if (onlyResponsive) "تمت إضافة $addedCount جهاز مستجيب من النطاق بنجاح"
-                        else "تمت إضافة $addedCount جهاز من النطاق بنجاح",
+                        else "تمت إضافة جميع عناوين النطاق ($addedCount عنوان) بنجاح",
                         isError = false
                     )
                     resetRangeScan()
@@ -550,7 +518,7 @@ class NetworkDevicesViewModel(
                 }
                 else -> {
                     _rangeScanState.update {
-                        it.copy(errorMessage = "لم يستجب أي جهاز ضمن النطاق ${parsed.startIp}-${parsed.endIp}. يمكنك اختيار «إضافة جميع عناوين الرنج» لإضافتها يدوياً.")
+                        it.copy(errorMessage = "لم يستجب أي جهاز ضمن النطاق ${parsed.startIp}-${parsed.endIp}. يمكنك اختيار «إضافة كل عناوين الرنج» لإضافتها جميعاً.")
                     }
                 }
             }
@@ -689,7 +657,8 @@ class NetworkDevicesViewModel(
             return
         }
 
-        val targets = uiState.value.filteredDevices.ifEmpty { uiState.value.allDevices }
+        val rawTargets = uiState.value.filteredDevices.ifEmpty { uiState.value.allDevices }
+        val targets = NetworkDevicePingEngine.sortDevicesByNumericIp(rawTargets)
         if (targets.isEmpty()) {
             setFeedback("لا توجد أجهزة شبكة مضافة للفحص بعد", isError = true)
             return
@@ -705,7 +674,7 @@ class NetworkDevicesViewModel(
             val targetIds = targets.map { it.id }.toSet()
             progressState.update {
                 it.copy(
-                    checkingDeviceIds = it.checkingDeviceIds + targetIds,
+                    checkingDeviceIds = emptySet(),
                     isBatchChecking = true,
                     batchCompletedCount = 0,
                     batchTotalCount = targets.size,
@@ -719,31 +688,36 @@ class NetworkDevicesViewModel(
             var offline = 0
 
             try {
-                NetworkDevicePingEngine.checkDevicesInParallel(
+                NetworkDevicePingEngine.checkDevicesSequentially(
                     context = appContext,
                     devices = targets,
-                    maxConcurrency = 6
-                ) { result ->
-                    persistCheckResult(result)
-                    when (result.status) {
-                        DeviceConnectionStatus.ONLINE -> online++
-                        DeviceConnectionStatus.SLOW -> slow++
-                        else -> offline++
+                    onDeviceStart = { device ->
+                        progressState.update { state ->
+                            state.copy(checkingDeviceIds = setOf(device.id))
+                        }
+                    },
+                    onDeviceChecked = { result ->
+                        persistCheckResult(result)
+                        when (result.status) {
+                            DeviceConnectionStatus.ONLINE -> online++
+                            DeviceConnectionStatus.SLOW -> slow++
+                            else -> offline++
+                        }
+                        progressState.update { state ->
+                            state.copy(
+                                checkingDeviceIds = state.checkingDeviceIds - result.deviceId,
+                                batchCompletedCount = (state.batchCompletedCount + 1).coerceAtMost(targets.size)
+                            )
+                        }
                     }
-                    progressState.update { state ->
-                        state.copy(
-                            checkingDeviceIds = state.checkingDeviceIds - result.deviceId,
-                            batchCompletedCount = (state.batchCompletedCount + 1).coerceAtMost(targets.size)
-                        )
-                    }
-                }
+                )
 
                 setFeedback(
-                    "اكتمل فحص ${targets.size} جهاز: متصل ($online) • بطيء ($slow) • متوقف ($offline)",
+                    "اكتمل الفحص المتسلسل لـ ${targets.size} جهاز: يعمل ($online) • بطيء ($slow) • متوقف ($offline)",
                     isError = offline > 0 && online == 0
                 )
             } catch (e: CancellationException) {
-                setFeedback("تم إيقاف الفحص الجماعي", isError = false)
+                setFeedback("تم إيقاف الفحص المتسلسل", isError = false)
                 throw e
             } catch (_: Exception) {
                 setFeedback("تعذر إكمال الفحص الجماعي لبعض الأجهزة", isError = true)

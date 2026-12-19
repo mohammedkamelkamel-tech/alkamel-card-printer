@@ -12,7 +12,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -24,6 +26,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Locale
 import kotlin.math.roundToInt
 
 data class NetworkDeviceCheckResult(
@@ -58,6 +61,12 @@ sealed class IpRangeParseResult {
 data class IpRangeProbeResult(
     val ipAddress: String,
     val checkResult: NetworkDeviceCheckResult
+)
+
+data class RangeImportPlan(
+    val entitiesToInsert: List<NetworkDeviceEntity>,
+    val skippedExistingCount: Int,
+    val totalInRange: Int
 )
 
 /**
@@ -125,8 +134,10 @@ object NetworkDevicePingEngine {
     private const val DEFAULT_PING_PACKETS = 3
     private const val RANGE_SCAN_PING_PACKETS = 2
     private const val DEFAULT_PING_TIMEOUT_SEC = 2
-    private const val DEFAULT_TCP_TIMEOUT_MS = 2000
+    private const val DEFAULT_TCP_TIMEOUT_MS = 2500
+    private const val ICMP_RETRY_DELAY_MS = 250L
     private const val TCP_INTER_ATTEMPT_DELAY_MS = 250L
+    private const val SEQUENTIAL_SCAN_PACING_DELAY_MS = 60L
     private const val RANGE_SCAN_PACING_DELAY_MS = 100L
 
     /**
@@ -310,9 +321,150 @@ object NetworkDevicePingEngine {
         }
     }
 
+    /**
+     * Converts a strict IPv4 string (e.g. `200.0.0.3`) into an unsigned 32-bit [Long]
+     * (`3355443203L`) so sorting and comparisons are strictly numeric rather than lexicographical.
+     * Returns null for non-IPv4 hostnames or malformed strings.
+     */
+    fun ipv4ToLongOrNull(rawIp: String): Long? {
+        val clean = rawIp.trim()
+        if (!isStrictIpv4(clean)) return null
+        val p = clean.split('.')
+        val o0 = p[0].toLongOrNull() ?: return null
+        val o1 = p[1].toLongOrNull() ?: return null
+        val o2 = p[2].toLongOrNull() ?: return null
+        val o3 = p[3].toLongOrNull() ?: return null
+        if (o0 !in 0L..255L || o1 !in 0L..255L || o2 !in 0L..255L || o3 !in 0L..255L) return null
+        return ((o0 and 0xFFL) shl 24) or
+            ((o1 and 0xFFL) shl 16) or
+            ((o2 and 0xFFL) shl 8) or
+            (o3 and 0xFFL)
+    }
+
+    /**
+     * Compares two IP/host strings numerically by IPv4 [Long] ascending.
+     * Valid IPv4 addresses always sort before non-IPv4 hostnames; hostnames fall back to
+     * case-insensitive alphabetical order.
+     */
+    fun compareIpAddressesNumeric(first: String, second: String): Int {
+        val firstNum = ipv4ToLongOrNull(first)
+        val secondNum = ipv4ToLongOrNull(second)
+        return when {
+            firstNum != null && secondNum != null -> firstNum.compareTo(secondNum)
+            firstNum != null -> -1
+            secondNum != null -> 1
+            else -> first.trim().compareTo(second.trim(), ignoreCase = true)
+        }
+    }
+
+    fun sortIpsNumeric(ips: List<String>): List<String> {
+        return ips.sortedWith { a, b -> compareIpAddressesNumeric(a, b) }
+    }
+
+    fun sortDevicesByNumericIp(devices: List<NetworkDeviceEntity>): List<NetworkDeviceEntity> {
+        return devices.sortedWith(
+            Comparator { a, b ->
+                val ipCmp = compareIpAddressesNumeric(a.ipAddress, b.ipAddress)
+                if (ipCmp != 0) return@Comparator ipCmp
+                val nameCmp = a.name.trim().compareTo(b.name.trim(), ignoreCase = true)
+                if (nameCmp != 0) return@Comparator nameCmp
+                a.id.compareTo(b.id)
+            }
+        )
+    }
+
+    /**
+     * Builds the ordered list of [NetworkDeviceEntity] records to insert for an IP range.
+     * - By default ([onlyResponsive] = false), includes ALL addresses in the range (online, slow,
+     *   offline, or unchecked) in ascending numeric IPv4 order, skipping ONLY already-saved IPs.
+     * - Unscanned addresses are saved as [DeviceConnectionStatus.UNCHECKED]; scanned addresses keep
+     *   their actual status (including [DeviceConnectionStatus.OFFLINE]) so totals match the full range.
+     */
+    fun buildRangeImportPlan(
+        parsedIps: List<String>,
+        existingIps: Set<String>,
+        namePrefix: String,
+        deviceType: NetworkDeviceType,
+        manufacturer: String,
+        locationGroup: String,
+        deviceNumber: String,
+        checkMethod: DeviceCheckMethod,
+        port: Int,
+        username: String,
+        encryptedPassword: String,
+        notes: String,
+        scannedResultsByIp: Map<String, NetworkDeviceCheckResult> = emptyMap(),
+        onlyResponsive: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis()
+    ): RangeImportPlan {
+        val normalizedExisting = existingIps.map { it.trim().lowercase(Locale.US) }.toSet()
+        val orderedIps = sortIpsNumeric(parsedIps)
+        val candidateIps = if (onlyResponsive) {
+            orderedIps.filter { ip ->
+                val st = scannedResultsByIp[ip]?.status
+                st == DeviceConnectionStatus.ONLINE || st == DeviceConnectionStatus.SLOW
+            }
+        } else {
+            orderedIps
+        }
+
+        val toInsert = ArrayList<NetworkDeviceEntity>(candidateIps.size)
+        val seenInBatch = HashSet<String>(candidateIps.size)
+        var skippedExisting = 0
+
+        for (rawIp in candidateIps) {
+            val ip = rawIp.trim()
+            val normalizedIp = ip.lowercase(Locale.US)
+            if (normalizedIp in normalizedExisting || !seenInBatch.add(normalizedIp)) {
+                skippedExisting++
+                continue
+            }
+            val probed = scannedResultsByIp[ip]
+            val autoName = buildAutoDeviceName(
+                prefix = namePrefix,
+                deviceType = deviceType,
+                ipAddress = ip
+            )
+            toInsert.add(
+                NetworkDeviceEntity(
+                    name = autoName,
+                    ipAddress = ip,
+                    macAddress = "",
+                    deviceType = deviceType,
+                    manufacturer = manufacturer.trim(),
+                    locationGroup = locationGroup.trim(),
+                    deviceNumber = deviceNumber.trim(),
+                    checkMethod = checkMethod,
+                    port = port,
+                    username = username.trim(),
+                    encryptedPassword = encryptedPassword,
+                    notes = notes.trim(),
+                    lastStatus = probed?.status ?: DeviceConnectionStatus.UNCHECKED,
+                    lastLatencyMs = probed?.latencyMs,
+                    lastPacketLossPercent = probed?.packetLossPercent,
+                    lastErrorMessage = probed?.errorMessage.orEmpty(),
+                    lastCheckedAtMillis = probed?.checkedAtMillis ?: 0L,
+                    latitude = null,
+                    longitude = null,
+                    createdAtMillis = nowMillis,
+                    updatedAtMillis = nowMillis
+                )
+            )
+        }
+
+        return RangeImportPlan(
+            entitiesToInsert = toInsert,
+            skippedExistingCount = skippedExisting,
+            totalInRange = orderedIps.size
+        )
+    }
+
     private fun ipv4ToLong(ip: String): Long {
         val p = ip.split('.').map { it.toLong() }
-        return (p[0] shl 24) or (p[1] shl 16) or (p[2] shl 8) or p[3]
+        return ((p[0] and 0xFFL) shl 24) or
+            ((p[1] and 0xFFL) shl 16) or
+            ((p[2] and 0xFFL) shl 8) or
+            (p[3] and 0xFFL)
     }
 
     private fun longToIpv4(value: Long): String {
@@ -396,10 +548,10 @@ object NetworkDevicePingEngine {
         val tcpAttempts = resolveSafeTcpProbeAttempts(effectivePort, isRangeScan)
 
         when (device.checkMethod) {
-            DeviceCheckMethod.ICMP_PING -> runIcmpOrReachableCheck(device.id, host, packetCount = pingPackets)
+            DeviceCheckMethod.ICMP_PING -> runIcmpWithConfirmationRetry(device.id, host, packetCount = pingPackets)
             DeviceCheckMethod.TCP_PORT -> runTcpPortCheck(device.id, host, effectivePort, attempts = tcpAttempts)
             DeviceCheckMethod.AUTO -> {
-                val icmpResult = runIcmpOrReachableCheck(device.id, host, packetCount = pingPackets)
+                val icmpResult = runIcmpWithConfirmationRetry(device.id, host, packetCount = pingPackets)
                 if (icmpResult.status == DeviceConnectionStatus.ONLINE ||
                     icmpResult.status == DeviceConnectionStatus.SLOW
                 ) {
@@ -420,6 +572,90 @@ object NetworkDevicePingEngine {
         }
     }
 
+    /**
+     * Pure sequential execution helper that orders [devices] numerically from lowest IPv4 [Long]
+     * to highest and invokes [checker] strictly one device at a time.
+     */
+    internal suspend fun <T> runDevicesInNumericOrder(
+        devices: List<NetworkDeviceEntity>,
+        onDeviceStart: suspend (NetworkDeviceEntity) -> Unit = {},
+        checker: suspend (NetworkDeviceEntity) -> T,
+        onDeviceChecked: suspend (T) -> Unit = {}
+    ): List<T> {
+        if (devices.isEmpty()) return emptyList()
+        val ordered = sortDevicesByNumericIp(devices)
+        val results = ArrayList<T>(ordered.size)
+        for (device in ordered) {
+            currentCoroutineContext().ensureActive()
+            onDeviceStart(device)
+            val result = checker(device)
+            onDeviceChecked(result)
+            results.add(result)
+        }
+        return results
+    }
+
+    /**
+     * Checks all [devices] strictly sequentially from lowest IPv4 numeric address to highest,
+     * emitting live callbacks per device so UI counters update immediately without network congestion.
+     */
+    suspend fun checkDevicesSequentially(
+        context: Context,
+        devices: List<NetworkDeviceEntity>,
+        onDeviceStart: suspend (NetworkDeviceEntity) -> Unit = {},
+        onDeviceChecked: suspend (NetworkDeviceCheckResult) -> Unit
+    ): List<NetworkDeviceCheckResult> {
+        if (devices.isEmpty()) return emptyList()
+        val ordered = sortDevicesByNumericIp(devices)
+        val results = ArrayList<NetworkDeviceCheckResult>(ordered.size)
+        for ((index, device) in ordered.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            onDeviceStart(device)
+            val result = checkDevice(context, device, isRangeScan = false)
+            onDeviceChecked(result)
+            results.add(result)
+            if (index < ordered.lastIndex) {
+                delay(SEQUENTIAL_SCAN_PACING_DELAY_MS)
+            }
+        }
+        return results
+    }
+
+    /**
+     * Scans an IP range strictly sequentially from lowest IPv4 numeric address to highest.
+     */
+    suspend fun scanIpRangeSequentially(
+        context: Context,
+        ipAddresses: List<String>,
+        deviceType: NetworkDeviceType,
+        checkMethod: DeviceCheckMethod,
+        port: Int,
+        onIpChecked: suspend (IpRangeProbeResult) -> Unit
+    ): List<IpRangeProbeResult> {
+        if (ipAddresses.isEmpty()) return emptyList()
+        val orderedIps = sortIpsNumeric(ipAddresses)
+        val results = ArrayList<IpRangeProbeResult>(orderedIps.size)
+        for ((index, ip) in orderedIps.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val probeDevice = NetworkDeviceEntity(
+                id = 0L,
+                name = ip,
+                ipAddress = ip,
+                deviceType = deviceType,
+                checkMethod = checkMethod,
+                port = port
+            )
+            val result = checkDevice(context, probeDevice, isRangeScan = true)
+            val probeResult = IpRangeProbeResult(ipAddress = ip, checkResult = result)
+            onIpChecked(probeResult)
+            results.add(probeResult)
+            if (index < orderedIps.lastIndex) {
+                delay(RANGE_SCAN_PACING_DELAY_MS)
+            }
+        }
+        return results
+    }
+
     suspend fun checkDevicesInParallel(
         context: Context,
         devices: List<NetworkDeviceEntity>,
@@ -427,8 +663,9 @@ object NetworkDevicePingEngine {
         onDeviceChecked: suspend (NetworkDeviceCheckResult) -> Unit
     ): List<NetworkDeviceCheckResult> = coroutineScope {
         if (devices.isEmpty()) return@coroutineScope emptyList()
+        val ordered = sortDevicesByNumericIp(devices)
         val semaphore = Semaphore(maxConcurrency.coerceIn(1, 6))
-        devices.map { device ->
+        ordered.map { device ->
             async(Dispatchers.IO) {
                 semaphore.withPermit {
                     val result = checkDevice(context, device, isRangeScan = false)
@@ -449,8 +686,9 @@ object NetworkDevicePingEngine {
         onIpChecked: suspend (IpRangeProbeResult) -> Unit
     ): List<IpRangeProbeResult> = coroutineScope {
         if (ipAddresses.isEmpty()) return@coroutineScope emptyList()
+        val ordered = sortIpsNumeric(ipAddresses)
         val semaphore = Semaphore(maxConcurrency.coerceIn(1, 6))
-        ipAddresses.map { ip ->
+        ordered.map { ip ->
             async(Dispatchers.IO) {
                 semaphore.withPermit {
                     val probeDevice = NetworkDeviceEntity(
@@ -469,6 +707,34 @@ object NetworkDevicePingEngine {
                 }
             }
         }.awaitAll()
+    }
+
+    /**
+     * Runs an ICMP ping check and performs one short confirmation retry when the first attempt
+     * returns OFFLINE due to transient timeout/ARP resolution delay, reducing false negatives.
+     */
+    private suspend fun runIcmpWithConfirmationRetry(
+        deviceId: Long,
+        host: String,
+        packetCount: Int = DEFAULT_PING_PACKETS,
+        timeoutSec: Int = DEFAULT_PING_TIMEOUT_SEC
+    ): NetworkDeviceCheckResult {
+        val first = runIcmpOrReachableCheck(deviceId, host, packetCount = packetCount, timeoutSec = timeoutSec)
+        if (first.status != DeviceConnectionStatus.OFFLINE) {
+            return first
+        }
+        val unrecoverable = first.errorMessage.contains("تعذر تحليل") ||
+            first.errorMessage.contains("غير متاحة")
+        if (unrecoverable) {
+            return first
+        }
+        delay(ICMP_RETRY_DELAY_MS)
+        val retry = runIcmpOrReachableCheck(deviceId, host, packetCount = 1, timeoutSec = timeoutSec)
+        return if (retry.status != DeviceConnectionStatus.OFFLINE) {
+            retry
+        } else {
+            first
+        }
     }
 
     private fun runIcmpOrReachableCheck(

@@ -1439,7 +1439,7 @@ private fun NetworkDeviceEditorDialog(
             !existingDevice?.username.isNullOrBlank() || initialPlainPassword.isNotBlank()
         )
     }
-    var rangeOnlyResponsive by remember { mutableStateOf(true) }
+    var rangeOnlyResponsive by remember { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
     var typeMenuExpanded by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -1664,7 +1664,7 @@ private fun NetworkDeviceEditorDialog(
                                             }
                                         }
 
-                                        // Mode selection: Responsive only vs All IPs in range
+                                        // Mode selection: All IPs in range (default) vs Responsive only
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -1672,16 +1672,16 @@ private fun NetworkDeviceEditorDialog(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             CompactFilterChip(
-                                                label = "فحص وإضافة المستجيبة فقط",
-                                                selected = rangeOnlyResponsive,
-                                                accent = StatusOnlineGreen,
-                                                onClick = { rangeOnlyResponsive = true }
-                                            )
-                                            CompactFilterChip(
                                                 label = "إضافة كل عناوين الرنج",
                                                 selected = !rangeOnlyResponsive,
                                                 accent = SkyFabBlue,
                                                 onClick = { rangeOnlyResponsive = false }
+                                            )
+                                            CompactFilterChip(
+                                                label = "فحص وإضافة المستجيبة فقط",
+                                                selected = rangeOnlyResponsive,
+                                                accent = StatusOnlineGreen,
+                                                onClick = { rangeOnlyResponsive = true }
                                             )
                                         }
 
@@ -1736,8 +1736,13 @@ private fun NetworkDeviceEditorDialog(
                                         }
 
                                         if (rangeScanState.items.isNotEmpty()) {
+                                            val newCountForMode = if (rangeOnlyResponsive) {
+                                                rangeScanState.newResponsiveCount
+                                            } else {
+                                                rangeScanState.newAllCount
+                                            }
                                             Text(
-                                                text = "نتائج الفحص: مستجيب (${rangeScanState.responsiveCount}) • جديد للإضافة (${rangeScanState.newResponsiveCount})",
+                                                text = "نتائج الفحص: يعمل (${rangeScanState.responsiveCount}) • متوقف (${rangeScanState.offlineCount}) • جديد للإضافة ($newCountForMode)",
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.onSurface
