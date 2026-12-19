@@ -18,19 +18,118 @@ interface NetworkDeviceDao {
         """
         SELECT * FROM network_devices
         ORDER BY
-            CASE lastStatus
-                WHEN 'OFFLINE' THEN 0
-                WHEN 'SLOW' THEN 1
-                WHEN 'UNCHECKED' THEN 2
-                ELSE 3
+            CASE
+                WHEN TRIM(ipAddress) GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*'
+                 AND TRIM(ipAddress) NOT GLOB '*[^0-9.]*'
+                 AND TRIM(ipAddress) NOT GLOB '*.*.*.*.*'
+                THEN 0
+                ELSE 1
             END ASC,
-            locationGroup COLLATE NOCASE ASC,
-            name COLLATE NOCASE ASC
+            CASE
+                WHEN TRIM(ipAddress) GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*'
+                 AND TRIM(ipAddress) NOT GLOB '*[^0-9.]*'
+                 AND TRIM(ipAddress) NOT GLOB '*.*.*.*.*'
+                THEN (
+                    CAST(SUBSTR(TRIM(ipAddress), 1, INSTR(TRIM(ipAddress), '.') - 1) AS INTEGER) * 16777216 +
+                    CAST(SUBSTR(
+                        SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                        1,
+                        INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') - 1
+                    ) AS INTEGER) * 65536 +
+                    CAST(SUBSTR(
+                        SUBSTR(
+                            SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                            INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') + 1
+                        ),
+                        1,
+                        INSTR(
+                            SUBSTR(
+                                SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                                INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') + 1
+                            ),
+                            '.'
+                        ) - 1
+                    ) AS INTEGER) * 256 +
+                    CAST(SUBSTR(
+                        SUBSTR(
+                            SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                            INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') + 1
+                        ),
+                        INSTR(
+                            SUBSTR(
+                                SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                                INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') + 1
+                            ),
+                            '.'
+                        ) + 1
+                    ) AS INTEGER)
+                )
+                ELSE 0
+            END ASC,
+            ipAddress COLLATE NOCASE ASC,
+            name COLLATE NOCASE ASC,
+            id ASC
         """
     )
     fun observeAllDevices(): Flow<List<NetworkDeviceEntity>>
 
-    @Query("SELECT * FROM network_devices ORDER BY locationGroup COLLATE NOCASE ASC, name COLLATE NOCASE ASC")
+    @Query(
+        """
+        SELECT * FROM network_devices
+        ORDER BY
+            CASE
+                WHEN TRIM(ipAddress) GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*'
+                 AND TRIM(ipAddress) NOT GLOB '*[^0-9.]*'
+                 AND TRIM(ipAddress) NOT GLOB '*.*.*.*.*'
+                THEN 0
+                ELSE 1
+            END ASC,
+            CASE
+                WHEN TRIM(ipAddress) GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*'
+                 AND TRIM(ipAddress) NOT GLOB '*[^0-9.]*'
+                 AND TRIM(ipAddress) NOT GLOB '*.*.*.*.*'
+                THEN (
+                    CAST(SUBSTR(TRIM(ipAddress), 1, INSTR(TRIM(ipAddress), '.') - 1) AS INTEGER) * 16777216 +
+                    CAST(SUBSTR(
+                        SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                        1,
+                        INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') - 1
+                    ) AS INTEGER) * 65536 +
+                    CAST(SUBSTR(
+                        SUBSTR(
+                            SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                            INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') + 1
+                        ),
+                        1,
+                        INSTR(
+                            SUBSTR(
+                                SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                                INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') + 1
+                            ),
+                            '.'
+                        ) - 1
+                    ) AS INTEGER) * 256 +
+                    CAST(SUBSTR(
+                        SUBSTR(
+                            SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                            INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') + 1
+                        ),
+                        INSTR(
+                            SUBSTR(
+                                SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1),
+                                INSTR(SUBSTR(TRIM(ipAddress), INSTR(TRIM(ipAddress), '.') + 1), '.') + 1
+                            ),
+                            '.'
+                        ) + 1
+                    ) AS INTEGER)
+                )
+                ELSE 0
+            END ASC,
+            ipAddress COLLATE NOCASE ASC,
+            name COLLATE NOCASE ASC,
+            id ASC
+        """
+    )
     suspend fun getAllDevicesOnce(): List<NetworkDeviceEntity>
 
     @Query("SELECT * FROM network_devices WHERE id = :deviceId LIMIT 1")

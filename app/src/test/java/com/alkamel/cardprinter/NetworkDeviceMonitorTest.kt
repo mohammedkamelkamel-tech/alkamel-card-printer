@@ -599,4 +599,80 @@ class NetworkDeviceMonitorTest {
         assertEquals(expectedOrder, startedOrder)
         assertEquals(expectedOrder, completedOrder)
     }
+
+    @Test
+    fun ipRangeParser_supportsArabicDigitsAndUnicodeDashes_andGeneratesExact148Addresses() {
+        val arabicRangeInput = "٢٠٠.٠.٠.٣ – ٢٠٠.٠.٠.١٥٠"
+        assertTrue(NetworkDevicePingEngine.isIpRangeInput(arabicRangeInput))
+        val parsed = NetworkDevicePingEngine.parseIpRange(arabicRangeInput)
+        assertTrue(parsed is IpRangeParseResult.Valid)
+        parsed as IpRangeParseResult.Valid
+        assertEquals(148, parsed.ips.size)
+        assertEquals("200.0.0.3", parsed.ips.first())
+        assertEquals("200.0.0.20", parsed.ips[17])
+        assertEquals("200.0.0.102", parsed.ips[99])
+        assertEquals("200.0.0.150", parsed.ips.last())
+    }
+
+    @Test
+    fun countsSummary_matchesExactStoredDevicesIncludingOfflineAndUncheckedForActiveFilters() {
+        val parsed = NetworkDevicePingEngine.parseIpRange("200.0.0.3-200.0.0.150") as IpRangeParseResult.Valid
+        val entities = parsed.ips.mapIndexed { idx, ip ->
+            val status = when {
+                idx < 40 -> DeviceConnectionStatus.ONLINE
+                idx < 50 -> DeviceConnectionStatus.SLOW
+                idx < 110 -> DeviceConnectionStatus.OFFLINE
+                else -> DeviceConnectionStatus.UNCHECKED
+            }
+            NetworkDeviceEntity(
+                id = (idx + 1).toLong(),
+                name = "AP-$ip",
+                ipAddress = ip,
+                locationGroup = DefaultDeviceLocationGroups.MAIN_SITE,
+                lastStatus = status
+            )
+        }
+
+        // Total must equal all 148 stored devices (including 60 offline + 38 unchecked)
+        val summary = NetworkDevicePingEngine.computeCountsSummary(entities)
+        assertEquals(148, summary.totalCount)
+        assertEquals(40, summary.onlineCount)
+        assertEquals(10, summary.slowCount)
+        assertEquals(60, summary.offlineCount)
+        assertEquals(38, summary.uncheckedCount)
+
+        // Even when shuffled (e.g., lexicographic DB order starting with 200.0.0.102, 200.0.0.103),
+        // numeric sort restores strict 200.0.0.3 .. 200.0.0.150 order
+        val lexicographicallySorted = entities.sortedBy { it.ipAddress }
+        assertEquals("200.0.0.10", lexicographicallySorted.first().ipAddress)
+        val numericallySorted = NetworkDevicePingEngine.sortDevicesByNumericIp(lexicographicallySorted)
+        assertEquals(148, numericallySorted.size)
+        assertEquals("200.0.0.3", numericallySorted[0].ipAddress)
+        assertEquals("200.0.0.4", numericallySorted[1].ipAddress)
+        assertEquals("200.0.0.20", numericallySorted[17].ipAddress)
+        assertEquals("200.0.0.102", numericallySorted[99].ipAddress)
+        assertEquals("200.0.0.103", numericallySorted[100].ipAddress)
+        assertEquals("200.0.0.150", numericallySorted[147].ipAddress)
+
+        // Same IP in a different locationGroup must NOT be treated as a duplicate
+        val existingInOtherGroup = entities.filter {
+            it.locationGroup.equals(DefaultDeviceLocationGroups.DISTRIBUTION_POINTS, ignoreCase = true)
+        }.map { it.ipAddress.lowercase() }.toSet()
+        val otherGroupPlan = NetworkDevicePingEngine.buildRangeImportPlan(
+            parsedIps = parsed.ips,
+            existingIps = existingInOtherGroup,
+            namePrefix = "Branch",
+            deviceType = NetworkDeviceType.ACCESS_POINT,
+            manufacturer = "Ubiquiti",
+            locationGroup = DefaultDeviceLocationGroups.DISTRIBUTION_POINTS,
+            deviceNumber = "",
+            checkMethod = DeviceCheckMethod.AUTO,
+            port = 80,
+            username = "",
+            encryptedPassword = "",
+            notes = ""
+        )
+        assertEquals(148, otherGroupPlan.entitiesToInsert.size)
+        assertEquals(0, otherGroupPlan.skippedExistingCount)
+    }
 }

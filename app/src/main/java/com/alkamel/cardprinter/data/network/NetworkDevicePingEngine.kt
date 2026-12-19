@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import com.alkamel.cardprinter.data.local.entity.NetworkDeviceEntity
 import com.alkamel.cardprinter.data.local.model.DeviceCheckMethod
 import com.alkamel.cardprinter.data.local.model.DeviceConnectionStatus
+import com.alkamel.cardprinter.data.local.model.NetworkDeviceCountsSummary
 import com.alkamel.cardprinter.data.local.model.NetworkDeviceType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -191,6 +192,19 @@ object NetworkDevicePingEngine {
         return macAddressRegex.matches(mac)
     }
 
+    private fun normalizeDigitsAndDashes(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when (ch) {
+                in '\u0660'..'\u0669' -> sb.append(('0'.code + (ch.code - '\u0660'.code)).toChar())
+                in '\u06F0'..'\u06F9' -> sb.append(('0'.code + (ch.code - '\u06F0'.code)).toChar())
+                '\u2013', '\u2014', '\u2212' -> sb.append('-')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString().trim()
+    }
+
     /**
      * Checks whether the user entered an IPv4 range expression such as:
      * - `10.0.0.4-10.0.0.9`
@@ -199,7 +213,7 @@ object NetworkDevicePingEngine {
      * Does NOT misclassify regular hostnames containing hyphens like `mikrotik-core.local`.
      */
     fun isIpRangeInput(rawInput: String): Boolean {
-        val cleaned = rawInput.trim().replace("\u2013", "-").replace("\u2014", "-")
+        val cleaned = normalizeDigitsAndDashes(rawInput)
         val dashIdx = cleaned.indexOf('-')
         if (dashIdx <= 0) return false
         val left = cleaned.substring(0, dashIdx).trim()
@@ -222,7 +236,7 @@ object NetworkDevicePingEngine {
      * into an ordered list of validated IPv4 addresses capped at [maxHosts].
      */
     fun parseIpRange(rawInput: String, maxHosts: Int = 254): IpRangeParseResult {
-        val normalized = rawInput.trim().replace("\u2013", "-").replace("\u2014", "-")
+        val normalized = normalizeDigitsAndDashes(rawInput)
         val parts = normalized.split('-')
         if (parts.size != 2) {
             return IpRangeParseResult.Invalid("صيغة النطاق غير صالحة (مثال: 10.0.0.4-10.0.0.9)")
@@ -370,6 +384,33 @@ object NetworkDevicePingEngine {
                 if (nameCmp != 0) return@Comparator nameCmp
                 a.id.compareTo(b.id)
             }
+        )
+    }
+
+    /**
+     * Computes live summary counts directly from the active filtered device list so the header
+     * «الإجمالي / يعمل / متوقف / بطيء» counters always equal the exact stored devices matching
+     * the current group/search filters.
+     */
+    fun computeCountsSummary(devices: List<NetworkDeviceEntity>): NetworkDeviceCountsSummary {
+        var online = 0
+        var offline = 0
+        var slow = 0
+        var unchecked = 0
+        for (device in devices) {
+            when (device.lastStatus) {
+                DeviceConnectionStatus.ONLINE -> online++
+                DeviceConnectionStatus.OFFLINE -> offline++
+                DeviceConnectionStatus.SLOW -> slow++
+                DeviceConnectionStatus.UNCHECKED -> unchecked++
+            }
+        }
+        return NetworkDeviceCountsSummary(
+            totalCount = devices.size,
+            onlineCount = online,
+            offlineCount = offline,
+            slowCount = slow,
+            uncheckedCount = unchecked
         )
     }
 

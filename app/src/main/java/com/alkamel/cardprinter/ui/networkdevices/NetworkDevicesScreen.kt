@@ -244,6 +244,10 @@ fun NetworkDevicesScreen(
                 onSelectStatus = { viewModel.selectStatusFilter(it) }
             )
 
+            val displayDevices = remember(state.filteredDevices) {
+                NetworkDevicePingEngine.sortDevicesByNumericIp(state.filteredDevices)
+            }
+
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
@@ -276,7 +280,7 @@ fun NetworkDevicesScreen(
                             }
                         )
                     }
-                } else if (state.filteredDevices.isEmpty()) {
+                } else if (displayDevices.isEmpty()) {
                     item(key = "empty_filtered") {
                         FilteredEmptyState(
                             onClearFilters = {
@@ -288,7 +292,7 @@ fun NetworkDevicesScreen(
                     }
                 } else {
                     items(
-                        items = state.filteredDevices,
+                        items = displayDevices,
                         key = { it.id }
                     ) { device ->
                         NetworkDeviceCard(
@@ -1439,7 +1443,6 @@ private fun NetworkDeviceEditorDialog(
             !existingDevice?.username.isNullOrBlank() || initialPlainPassword.isNotBlank()
         )
     }
-    var rangeOnlyResponsive by remember { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
     var typeMenuExpanded by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -1657,32 +1660,11 @@ private fun NetworkDeviceEditorDialog(
                                                     color = SkyFabBlue
                                                 )
                                                 Text(
-                                                    text = "من ${parsedRange.startIp} إلى ${parsedRange.endIp} • دون تكرار الأجهزة الموجودة",
+                                                    text = "من ${parsedRange.startIp} إلى ${parsedRange.endIp} • سيتم إضافة جميع عناوين النطاق (${parsedRange.ips.size}) سواء كانت متصلة أو متوقفة، مع منع تكرار العناوين الموجودة في نفس الموقع فقط",
                                                     fontSize = 11.sp,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
-                                        }
-
-                                        // Mode selection: All IPs in range (default) vs Responsive only
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            CompactFilterChip(
-                                                label = "إضافة كل عناوين الرنج",
-                                                selected = !rangeOnlyResponsive,
-                                                accent = SkyFabBlue,
-                                                onClick = { rangeOnlyResponsive = false }
-                                            )
-                                            CompactFilterChip(
-                                                label = "فحص وإضافة المستجيبة فقط",
-                                                selected = rangeOnlyResponsive,
-                                                accent = StatusOnlineGreen,
-                                                onClick = { rangeOnlyResponsive = true }
-                                            )
                                         }
 
                                         OutlinedButton(
@@ -1736,13 +1718,8 @@ private fun NetworkDeviceEditorDialog(
                                         }
 
                                         if (rangeScanState.items.isNotEmpty()) {
-                                            val newCountForMode = if (rangeOnlyResponsive) {
-                                                rangeScanState.newResponsiveCount
-                                            } else {
-                                                rangeScanState.newAllCount
-                                            }
                                             Text(
-                                                text = "نتائج الفحص: يعمل (${rangeScanState.responsiveCount}) • متوقف (${rangeScanState.offlineCount}) • جديد للإضافة ($newCountForMode)",
+                                                text = "نتائج الفحص: يعمل (${rangeScanState.responsiveCount}) • متوقف (${rangeScanState.offlineCount}) • جديد للإضافة (${rangeScanState.newAllCount})",
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.onSurface
@@ -2301,7 +2278,7 @@ private fun NetworkDeviceEditorDialog(
                                     }
                                     is IpRangeParseResult.Valid -> {
                                         localError = null
-                                        onSaveRange(form, rangeOnlyResponsive)
+                                        onSaveRange(form, false)
                                     }
                                     null -> {
                                         localError = "صيغة نطاق IP غير صالحة"
@@ -2335,13 +2312,6 @@ private fun NetworkDeviceEditorDialog(
                         val buttonText = when {
                             rangeScanState.isSaving -> "جارٍ الحفظ..."
                             existingDevice != null -> "حفظ التعديلات"
-                            isRangeMode && rangeOnlyResponsive -> {
-                                if (rangeScanState.isComplete) {
-                                    "إضافة المستجيبة (${rangeScanState.newResponsiveCount})"
-                                } else {
-                                    "فحص وإضافة المستجيبة"
-                                }
-                            }
                             isRangeMode -> {
                                 val total = (parsedRange as? IpRangeParseResult.Valid)?.ips?.size ?: 0
                                 "إضافة كل الرنج ($total)"

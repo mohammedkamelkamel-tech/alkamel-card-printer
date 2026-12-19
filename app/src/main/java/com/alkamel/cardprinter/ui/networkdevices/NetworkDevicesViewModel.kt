@@ -147,11 +147,10 @@ class NetworkDevicesViewModel(
 
     val uiState: StateFlow<NetworkDevicesUiState> = combine(
         repository.observeAllNetworkDevices(),
-        repository.observeNetworkDeviceCounts(),
         repository.observeNetworkDeviceLocationGroups(),
         filterState,
         progressState
-    ) { devices, summary, dbGroups, filters, progress ->
+    ) { devices, dbGroups, filters, progress ->
         val mergedGroups = (DefaultDeviceLocationGroups.ALL + dbGroups)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -159,10 +158,9 @@ class NetworkDevicesViewModel(
 
         val sortedDevices = NetworkDevicePingEngine.sortDevicesByNumericIp(devices)
         val query = filters.searchQuery.trim().lowercase()
-        val filtered = sortedDevices.filter { device ->
-            val matchesStatus = filters.selectedStatus == null || device.lastStatus == filters.selectedStatus
+        val groupAndSearchFiltered = sortedDevices.filter { device ->
             val matchesGroup = filters.selectedGroup == null ||
-                device.locationGroup.equals(filters.selectedGroup, ignoreCase = true)
+                device.locationGroup.trim().equals(filters.selectedGroup.trim(), ignoreCase = true)
             val matchesQuery = query.isEmpty() ||
                 device.name.lowercase().contains(query) ||
                 device.ipAddress.lowercase().contains(query) ||
@@ -172,13 +170,23 @@ class NetworkDevicesViewModel(
                 device.locationGroup.lowercase().contains(query) ||
                 device.deviceNumber.lowercase().contains(query) ||
                 device.notes.lowercase().contains(query)
-            matchesStatus && matchesGroup && matchesQuery
+            matchesGroup && matchesQuery
+        }
+
+        // Compute counters atomically from the exact stored devices matching active group/search filters
+        val effectiveSummary = NetworkDevicePingEngine.computeCountsSummary(groupAndSearchFiltered)
+
+        // Apply optional status filter while strictly preserving ascending numeric IPv4 order
+        val filtered = if (filters.selectedStatus == null) {
+            groupAndSearchFiltered
+        } else {
+            groupAndSearchFiltered.filter { it.lastStatus == filters.selectedStatus }
         }
 
         NetworkDevicesUiState(
             allDevices = sortedDevices,
             filteredDevices = filtered,
-            summary = summary,
+            summary = effectiveSummary,
             availableGroups = mergedGroups,
             searchQuery = filters.searchQuery,
             selectedStatusFilter = filters.selectedStatus,
@@ -303,11 +311,13 @@ class NetworkDevicesViewModel(
         }
 
         val resolvedPort = input.portText.trim().toIntOrNull() ?: input.deviceType.defaultPort
-        val rangeKey = "${validRange.startIp}-${validRange.endIp}|${input.checkMethod.name}|$resolvedPort"
+        val resolvedGroup = input.locationGroup.trim().ifEmpty { DefaultDeviceLocationGroups.MAIN_SITE }
+        val rangeKey = "${validRange.startIp}-${validRange.endIp}|${input.checkMethod.name}|$resolvedPort|${resolvedGroup.lowercase()}"
 
         rangeScanJob?.cancel()
         rangeScanJob = viewModelScope.launch {
             val existingIps = repository.getAllNetworkDevicesOnce()
+                .filter { it.locationGroup.trim().equals(resolvedGroup, ignoreCase = true) }
                 .map { it.ipAddress.trim().lowercase() }
                 .toSet()
 
@@ -341,7 +351,9 @@ class NetworkDevicesViewModel(
                         checkResult = probe.checkResult
                     )
                     collected.add(item)
-                    val snapshot = collected.toList()
+                    val snapshot = collected.sortedWith { a, b ->
+                        NetworkDevicePingEngine.compareIpAddressesNumeric(a.ipAddress, b.ipAddress)
+                    }
                     _rangeScanState.update { state ->
                         state.copy(
                             scannedCount = snapshot.size,
@@ -367,7 +379,7 @@ class NetworkDevicesViewModel(
 
     fun saveRangeDevices(
         input: NetworkDeviceFormInput,
-        onlyResponsive: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") onlyResponsive: Boolean = false,
         onSaved: () -> Unit
     ) {
         val validationError = validateForm(input, allowRange = true)
@@ -379,81 +391,32 @@ class NetworkDevicesViewModel(
         val parsed = NetworkDevicePingEngine.parseIpRange(input.ipAddress) as? IpRangeParseResult.Valid
             ?: return
 
-        if (onlyResponsive && !NetworkDevicePingEngine.isNetworkConnected(appContext) && !_rangeScanState.value.isComplete) {
-            _rangeScanState.update {
-                it.copy(errorMessage = "الهاتف غير متصل بالشبكة المحلية أو الواي فاي لفحص الأجهزة المستجيبة.")
-            }
-            return
-        }
-
         val resolvedPort = input.portText.trim().toIntOrNull() ?: input.deviceType.defaultPort
-        val rangeKey = "${parsed.startIp}-${parsed.endIp}|${input.checkMethod.name}|$resolvedPort"
+        val resolvedGroup = input.locationGroup.trim().ifEmpty { DefaultDeviceLocationGroups.MAIN_SITE }
+        val rangeKey = "${parsed.startIp}-${parsed.endIp}|${input.checkMethod.name}|$resolvedPort|${resolvedGroup.lowercase()}"
 
         rangeScanJob?.cancel()
         rangeScanJob = viewModelScope.launch {
+            // Exclude ONLY addresses already stored in the exact same location/group
             val existingIps = repository.getAllNetworkDevicesOnce()
+                .filter { it.locationGroup.trim().equals(resolvedGroup, ignoreCase = true) }
                 .map { it.ipAddress.trim().lowercase() }
                 .toSet()
 
             val orderedIps = NetworkDevicePingEngine.sortIpsNumeric(parsed.ips)
             val currentScan = _rangeScanState.value
-            val scanMap: Map<String, NetworkDeviceCheckResult> = if (currentScan.rangeKey == rangeKey && currentScan.isComplete) {
+            val scanMap: Map<String, NetworkDeviceCheckResult> = if (currentScan.rangeKey == rangeKey) {
                 currentScan.items.associate { it.ipAddress to it.checkResult }
-            } else if (onlyResponsive) {
-                // Sequential scan from lowest IPv4 to highest when user explicitly selects responsive-only mode
-                _rangeScanState.value = RangeScanUiState(
-                    rangeKey = rangeKey,
-                    isScanning = true,
-                    isSaving = true,
-                    scannedCount = 0,
-                    totalCount = orderedIps.size
-                )
-                val collected = ArrayList<RangeScanItem>(orderedIps.size)
-                try {
-                    NetworkDevicePingEngine.scanIpRangeSequentially(
-                        context = appContext,
-                        ipAddresses = orderedIps,
-                        deviceType = input.deviceType,
-                        checkMethod = input.checkMethod,
-                        port = resolvedPort
-                    ) { probe ->
-                        val item = RangeScanItem(
-                            ipAddress = probe.ipAddress,
-                            status = probe.checkResult.status,
-                            latencyMs = probe.checkResult.latencyMs,
-                            packetLossPercent = probe.checkResult.packetLossPercent,
-                            alreadyExists = probe.ipAddress.lowercase() in existingIps,
-                            checkResult = probe.checkResult
-                        )
-                        collected.add(item)
-                        val snapshot = collected.toList()
-                        _rangeScanState.update { state ->
-                            state.copy(
-                                scannedCount = snapshot.size,
-                                items = snapshot
-                            )
-                        }
-                    }
-                    _rangeScanState.update { it.copy(isScanning = false, isComplete = true) }
-                    collected.associate { it.ipAddress to it.checkResult }
-                } catch (e: CancellationException) {
-                    _rangeScanState.update { it.copy(isScanning = false, isSaving = false) }
-                    throw e
-                }
             } else {
-                if (currentScan.rangeKey == rangeKey) {
-                    currentScan.items.associate { it.ipAddress to it.checkResult }
-                } else {
-                    emptyMap()
-                }
+                emptyMap()
             }
 
             _rangeScanState.update { it.copy(isSaving = true, errorMessage = null) }
 
             val now = System.currentTimeMillis()
-            val resolvedGroup = input.locationGroup.trim().ifEmpty { DefaultDeviceLocationGroups.MAIN_SITE }
             val encryptedPass = NetworkDeviceCredentialCipher.encrypt(appContext, input.password)
 
+            // Always insert ALL addresses in the IP range without excluding offline/unresponsive hosts
             val importPlan = NetworkDevicePingEngine.buildRangeImportPlan(
                 parsedIps = orderedIps,
                 existingIps = existingIps,
@@ -468,7 +431,7 @@ class NetworkDevicesViewModel(
                 encryptedPassword = encryptedPass,
                 notes = input.notes,
                 scannedResultsByIp = scanMap,
-                onlyResponsive = onlyResponsive,
+                onlyResponsive = false,
                 nowMillis = now
             )
 
@@ -496,7 +459,7 @@ class NetworkDevicesViewModel(
             when {
                 addedCount > 0 && skippedExistingCount > 0 -> {
                     setFeedback(
-                        "تمت إضافة $addedCount عنوان من النطاق بالكامل (وتم تخطي $skippedExistingCount موجودة مسبقاً دون تكرار)",
+                        "تمت إضافة $addedCount عنوان من أصل ${importPlan.totalInRange} (تم تخطي $skippedExistingCount مكرر في نفس الموقع «$resolvedGroup»)",
                         isError = false
                     )
                     resetRangeScan()
@@ -504,8 +467,7 @@ class NetworkDevicesViewModel(
                 }
                 addedCount > 0 -> {
                     setFeedback(
-                        if (onlyResponsive) "تمت إضافة $addedCount جهاز مستجيب من النطاق بنجاح"
-                        else "تمت إضافة جميع عناوين النطاق ($addedCount عنوان) بنجاح",
+                        "تمت إضافة جميع عناوين النطاق ($addedCount من أصل ${importPlan.totalInRange}) بنجاح (متكرر: 0)",
                         isError = false
                     )
                     resetRangeScan()
@@ -513,12 +475,12 @@ class NetworkDevicesViewModel(
                 }
                 skippedExistingCount > 0 -> {
                     _rangeScanState.update {
-                        it.copy(errorMessage = "جميع الأجهزة المؤهلة في هذا النطاق ($skippedExistingCount) مضافة مسبقاً")
+                        it.copy(errorMessage = "جميع عناوين النطاق ($skippedExistingCount عنوان) موجودة مسبقاً في نفس الموقع «$resolvedGroup»")
                     }
                 }
                 else -> {
                     _rangeScanState.update {
-                        it.copy(errorMessage = "لم يستجب أي جهاز ضمن النطاق ${parsed.startIp}-${parsed.endIp}. يمكنك اختيار «إضافة كل عناوين الرنج» لإضافتها جميعاً.")
+                        it.copy(errorMessage = "تعذر توليد عناوين صالحة للنطاق ${parsed.startIp}-${parsed.endIp}")
                     }
                 }
             }
@@ -534,18 +496,20 @@ class NetworkDevicesViewModel(
 
         viewModelScope.launch {
             val cleanIp = input.ipAddress.trim()
+            val resolvedGroup = input.locationGroup.trim().ifEmpty { DefaultDeviceLocationGroups.MAIN_SITE }
             if (existingDevice == null) {
-                val duplicate = repository.getAllNetworkDevicesOnce()
-                    .any { it.ipAddress.equals(cleanIp, ignoreCase = true) }
+                val duplicate = repository.getAllNetworkDevicesOnce().any {
+                    it.ipAddress.trim().equals(cleanIp, ignoreCase = true) &&
+                        it.locationGroup.trim().equals(resolvedGroup, ignoreCase = true)
+                }
                 if (duplicate) {
-                    setFeedback("الجهاز بعنوان $cleanIp موجود مسبقاً في القائمة", isError = true)
+                    setFeedback("الجهاز بعنوان $cleanIp موجود مسبقاً في نفس الموقع «$resolvedGroup»", isError = true)
                     return@launch
                 }
             }
 
             val now = System.currentTimeMillis()
             val resolvedPort = input.portText.trim().toIntOrNull() ?: input.deviceType.defaultPort
-            val resolvedGroup = input.locationGroup.trim().ifEmpty { DefaultDeviceLocationGroups.MAIN_SITE }
             val encryptedPass = NetworkDeviceCredentialCipher.encrypt(appContext, input.password)
             val parsedCoords = DeviceGpsHelper.parseCoordinatePair(input.latitudeText, input.longitudeText) as? CoordinateParseResult.Valid
 
@@ -754,14 +718,17 @@ class NetworkDevicesViewModel(
                 return@launch
             }
 
-            val existingByIp = repository.getAllNetworkDevicesOnce()
-                .associateBy { it.ipAddress.trim().lowercase() }
+            val existingByKey = repository.getAllNetworkDevicesOnce()
+                .associateBy {
+                    "${it.ipAddress.trim().lowercase()}|${it.locationGroup.trim().lowercase()}"
+                }
             val now = System.currentTimeMillis()
             var added = 0
             var updated = 0
 
             for (record in records) {
-                val existing = existingByIp[record.ipAddress.trim().lowercase()]
+                val recordKey = "${record.ipAddress.trim().lowercase()}|${record.locationGroup.trim().lowercase()}"
+                val existing = existingByKey[recordKey]
                 if (existing == null) {
                     val entity = NetworkDeviceEntity(
                         name = record.name,
