@@ -4,14 +4,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.alkamel.cardprinter.data.mikrotik.MaintenanceInstallResult
 import com.alkamel.cardprinter.data.mikrotik.MaintenanceRunResult
+import com.alkamel.cardprinter.data.mikrotik.MikrotikCredentials
 import com.alkamel.cardprinter.data.mikrotik.MikrotikMaintenanceManager
 import com.alkamel.cardprinter.data.mikrotik.RouterMaintenancePresence
+import com.alkamel.cardprinter.data.session.ActiveSession
 import com.alkamel.cardprinter.data.session.LocalSessionHolder
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 enum class MaintenanceTab(val title: String) {
     RUN_NOW("الصيانة الآن"),
@@ -33,6 +37,7 @@ data class MaintenanceUiState(
     val hasConfiguredRouter: Boolean = false,
     val isConnectedToMikrotik: Boolean = false,
     val isBusy: Boolean = false,
+    val isCheckingPresence: Boolean = false,
     val activeStepMessage: String = "",
     val presence: RouterMaintenancePresence? = null,
     val statusMessage: String? = null,
@@ -45,6 +50,10 @@ class MaintenanceViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(MaintenanceUiState())
     val uiState: StateFlow<MaintenanceUiState> = _uiState.asStateFlow()
 
+    private var activeRouterKey: String? = null
+    private var lastCheckedRouterKey: String? = null
+    private var presenceCheckJob: Job? = null
+
     init {
         viewModelScope.launch {
             LocalSessionHolder.activeSession.collect { session ->
@@ -53,30 +62,97 @@ class MaintenanceViewModel : ViewModel() {
                 } else {
                     ""
                 }
+                val newRouterKey = buildRouterKey(session)
+                val routerChanged = newRouterKey != activeRouterKey
+                if (routerChanged) {
+                    activeRouterKey = newRouterKey
+                    lastCheckedRouterKey = null
+                    presenceCheckJob?.cancel()
+                    presenceCheckJob = null
+                }
                 _uiState.update { current ->
                     current.copy(
                         networkName = session?.networkName?.ifBlank { hostLabel } ?: "غير متصل",
                         hostPortLabel = hostLabel,
                         activeUser = session?.username.orEmpty(),
                         hasConfiguredRouter = session?.hasConfiguredRouter == true,
-                        isConnectedToMikrotik = session?.isConnectedToMikrotik == true
+                        isConnectedToMikrotik = session?.isConnectedToMikrotik == true,
+                        presence = if (routerChanged) null else current.presence,
+                        isCheckingPresence = if (routerChanged) false else current.isCheckingPresence,
+                        statusMessage = if (routerChanged && !current.isBusy) null else current.statusMessage
                     )
+                }
+                if (routerChanged && _uiState.value.selectedTab == MaintenanceTab.INSTALL_COMMANDS) {
+                    refreshPresenceIfNeeded()
                 }
             }
         }
     }
 
     fun selectTab(tab: MaintenanceTab) {
-        _uiState.update { it.copy(selectedTab = tab) }
+        _uiState.update { current ->
+            if (current.selectedTab == tab) {
+                current
+            } else {
+                current.copy(
+                    selectedTab = tab,
+                    statusMessage = if (current.isBusy) current.statusMessage else null
+                )
+            }
+        }
+        if (tab == MaintenanceTab.INSTALL_COMMANDS) {
+            refreshPresenceIfNeeded()
+        }
     }
 
     fun clearSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    /**
+     * Performs a single strictly read-only presence check (`/system/scheduler/print` & `/system/script/print`)
+     * when opening the «إضافة أوامر الصيانة لروتر» tab so the user immediately sees accurate live status.
+     * Never mutates the router and never runs in Offline View Mode.
+     */
+    fun refreshPresenceIfNeeded() {
+        if (_uiState.value.isBusy || _uiState.value.isCheckingPresence) return
+        val session = LocalSessionHolder.activeSession.value ?: return
+        if (session.isOfflineMode || !session.hasConfiguredRouter) return
+        val routerKey = buildRouterKey(session) ?: return
+        if (lastCheckedRouterKey == routerKey && _uiState.value.presence != null) return
+
+        val credentials = session.toCredentials()
+        if (MikrotikMaintenanceManager.validateCredentials(credentials) != null) return
+
+        presenceCheckJob?.cancel()
+        presenceCheckJob = viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingPresence = true) }
+            val result = MikrotikMaintenanceManager.checkCommandsPresence(credentials)
+            result.onSuccess { presence ->
+                if (activeRouterKey == routerKey) {
+                    lastCheckedRouterKey = routerKey
+                    _uiState.update { current ->
+                        current.copy(
+                            isCheckingPresence = false,
+                            presence = presence
+                        )
+                    }
+                }
+            }.onFailure {
+                if (activeRouterKey == routerKey) {
+                    _uiState.update { it.copy(isCheckingPresence = false) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Synchronous local validation before opening the «الصيانة الآن» confirmation dialog.
+     * Sends ZERO commands to the router.
+     */
     fun verifyRouterReadyForMaintenance(): Boolean {
-        val session = LocalSessionHolder.activeSession.value
-        val validationError = MikrotikMaintenanceManager.validateCredentials(session?.toCredentials())
+        if (_uiState.value.isBusy) return false
+        val (_, validationError) = resolveValidatedCredentials(LocalSessionHolder.activeSession.value)
         if (validationError != null) {
             _uiState.update {
                 it.copy(
@@ -91,10 +167,8 @@ class MaintenanceViewModel : ViewModel() {
     }
 
     fun installCommandsToRouter() {
-        if (_uiState.value.isBusy) return
         val session = LocalSessionHolder.activeSession.value
-        val credentials = session?.toCredentials()
-        val validationError = MikrotikMaintenanceManager.validateCredentials(credentials)
+        val (credentials, validationError) = resolveValidatedCredentials(session)
         if (validationError != null || credentials == null) {
             val err = validationError ?: "لا يوجد راوتر مايكروتيك متصل حالياً. يرجى تسجيل الدخول إلى الراوتر أولاً."
             _uiState.update {
@@ -107,15 +181,12 @@ class MaintenanceViewModel : ViewModel() {
             return
         }
 
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isBusy = true,
-                    activeStepMessage = "جارٍ الاتصال بالراوتر والتحقق من الأوامر...",
-                    statusMessage = null
-                )
-            }
+        if (!tryAcquireBusy("جارٍ الاتصال بالراوتر والتحقق من الأوامر...")) return
+        presenceCheckJob?.cancel()
+        presenceCheckJob = null
+        val routerKey = buildRouterKey(session)
 
+        viewModelScope.launch {
             when (
                 val result = MikrotikMaintenanceManager.installMaintenanceCommandsOnce(
                     credentials = credentials,
@@ -125,9 +196,11 @@ class MaintenanceViewModel : ViewModel() {
                 )
             ) {
                 is MaintenanceInstallResult.AlreadyExists -> {
+                    lastCheckedRouterKey = routerKey
                     _uiState.update {
                         it.copy(
                             isBusy = false,
+                            isCheckingPresence = false,
                             activeStepMessage = "",
                             presence = result.presence,
                             statusMessage = result.message,
@@ -137,9 +210,11 @@ class MaintenanceViewModel : ViewModel() {
                     }
                 }
                 is MaintenanceInstallResult.Installed -> {
+                    lastCheckedRouterKey = routerKey
                     _uiState.update {
                         it.copy(
                             isBusy = false,
+                            isCheckingPresence = false,
                             activeStepMessage = "",
                             presence = result.presence,
                             statusMessage = result.message,
@@ -152,6 +227,7 @@ class MaintenanceViewModel : ViewModel() {
                     _uiState.update {
                         it.copy(
                             isBusy = false,
+                            isCheckingPresence = false,
                             activeStepMessage = "",
                             statusMessage = result.errorMessage,
                             statusTone = MaintenanceFeedbackTone.ERROR,
@@ -164,10 +240,8 @@ class MaintenanceViewModel : ViewModel() {
     }
 
     fun executeMaintenanceNow() {
-        if (_uiState.value.isBusy) return
         val session = LocalSessionHolder.activeSession.value
-        val credentials = session?.toCredentials()
-        val validationError = MikrotikMaintenanceManager.validateCredentials(credentials)
+        val (credentials, validationError) = resolveValidatedCredentials(session)
         if (validationError != null || credentials == null) {
             val err = validationError ?: "لا يوجد راوتر مايكروتيك متصل حالياً. يرجى تسجيل الدخول إلى الراوتر أولاً."
             _uiState.update {
@@ -180,15 +254,12 @@ class MaintenanceViewModel : ViewModel() {
             return
         }
 
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isBusy = true,
-                    activeStepMessage = "جارٍ الاتصال بالراوتر لبدء الصيانة...",
-                    statusMessage = null
-                )
-            }
+        if (!tryAcquireBusy("جارٍ الاتصال بالراوتر لبدء الصيانة...")) return
+        presenceCheckJob?.cancel()
+        presenceCheckJob = null
+        val routerKey = buildRouterKey(session)
 
+        viewModelScope.launch {
             when (
                 val result = MikrotikMaintenanceManager.runMaintenanceNow(
                     credentials = credentials,
@@ -198,14 +269,17 @@ class MaintenanceViewModel : ViewModel() {
                 )
             ) {
                 is MaintenanceRunResult.Success -> {
+                    lastCheckedRouterKey = routerKey
+                    val verifiedPresence = result.presence ?: RouterMaintenancePresence(
+                        schedulerExists = true,
+                        scriptExists = true
+                    )
                     _uiState.update {
                         it.copy(
                             isBusy = false,
+                            isCheckingPresence = false,
                             activeStepMessage = "",
-                            presence = RouterMaintenancePresence(
-                                schedulerExists = true,
-                                scriptExists = true
-                            ),
+                            presence = verifiedPresence,
                             statusMessage = result.message,
                             statusTone = MaintenanceFeedbackTone.SUCCESS,
                             snackbarMessage = result.message
@@ -216,6 +290,7 @@ class MaintenanceViewModel : ViewModel() {
                     _uiState.update {
                         it.copy(
                             isBusy = false,
+                            isCheckingPresence = false,
                             activeStepMessage = "",
                             statusMessage = result.errorMessage,
                             statusTone = MaintenanceFeedbackTone.ERROR,
@@ -225,5 +300,44 @@ class MaintenanceViewModel : ViewModel() {
                 }
             }
         }
+    }
+
+    private fun tryAcquireBusy(stepMessage: String): Boolean {
+        while (true) {
+            val current = _uiState.value
+            if (current.isBusy) return false
+            val next = current.copy(
+                isBusy = true,
+                isCheckingPresence = false,
+                activeStepMessage = stepMessage,
+                statusMessage = null
+            )
+            if (_uiState.compareAndSet(current, next)) return true
+        }
+    }
+
+    private fun resolveValidatedCredentials(
+        session: ActiveSession?
+    ): Pair<MikrotikCredentials?, String?> {
+        if (session == null) {
+            return null to "لا يوجد راوتر مايكروتيك متصل حالياً. يرجى تسجيل الدخول إلى الراوتر أولاً."
+        }
+        if (session.isOfflineMode) {
+            return null to "التطبيق يعمل حالياً في وضع العرض بدون اتصال. يرجى تسجيل الدخول المباشر إلى راوتر المايكروتيك أولاً."
+        }
+        val credentials = session.toCredentials()
+        val error = MikrotikMaintenanceManager.validateCredentials(credentials)
+        return if (error != null) null to error else credentials to null
+    }
+
+    private fun buildRouterKey(session: ActiveSession?): String? {
+        if (session == null || session.isOfflineMode || session.hostAddress.isBlank()) return null
+        return "${session.hostAddress.trim().lowercase(Locale.US)}:${session.port}:${session.username.trim()}"
+    }
+
+    override fun onCleared() {
+        presenceCheckJob?.cancel()
+        presenceCheckJob = null
+        super.onCleared()
     }
 }

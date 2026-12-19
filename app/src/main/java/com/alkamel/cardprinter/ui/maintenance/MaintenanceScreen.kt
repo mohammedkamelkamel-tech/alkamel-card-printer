@@ -157,6 +157,7 @@ fun MaintenanceScreen(
                     MaintenanceTab.INSTALL_COMMANDS -> {
                         InstallCommandsTabContent(
                             isBusy = state.isBusy,
+                            isCheckingPresence = state.isCheckingPresence,
                             presence = state.presence,
                             onInstallCommandsClick = { viewModel.installCommandsToRouter() }
                         )
@@ -221,6 +222,7 @@ fun MaintenanceScreen(
                         showConfirmRunDialog = false
                         viewModel.executeMaintenanceNow()
                     },
+                    enabled = !state.isBusy,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaintenanceDangerRed,
@@ -528,6 +530,7 @@ private fun RunMaintenanceNowTabContent(
 @Composable
 private fun InstallCommandsTabContent(
     isBusy: Boolean,
+    isCheckingPresence: Boolean,
     presence: RouterMaintenancePresence?,
     onInstallCommandsClick: () -> Unit
 ) {
@@ -586,13 +589,17 @@ private fun InstallCommandsTabContent(
                     modifier = Modifier.weight(1f),
                     title = "Scheduler",
                     name = MikrotikMaintenanceManager.SCHEDULER_NAME,
-                    exists = presence?.schedulerExists
+                    exists = presence?.schedulerExists,
+                    needsAttention = presence?.schedulerNeedsUpgrade == true,
+                    isChecking = isCheckingPresence
                 )
                 CommandPresenceBadge(
                     modifier = Modifier.weight(1f),
                     title = "Script",
                     name = MikrotikMaintenanceManager.SCRIPT_NAME,
-                    exists = presence?.scriptExists
+                    exists = presence?.scriptExists,
+                    needsAttention = presence?.scriptNeedsUpgrade == true,
+                    isChecking = isCheckingPresence
                 )
             }
 
@@ -635,17 +642,23 @@ private fun CommandPresenceBadge(
     modifier: Modifier = Modifier,
     title: String,
     name: String,
-    exists: Boolean?
+    exists: Boolean?,
+    needsAttention: Boolean = false,
+    isChecking: Boolean = false
 ) {
-    val badgeColor = when (exists) {
-        true -> MaintenanceSuccessGreen
-        false -> MaintenanceWarningAmber
-        null -> MaterialTheme.colorScheme.onSurfaceVariant
+    val badgeColor = when {
+        isChecking && exists == null -> SkyFabBlue
+        exists == true && needsAttention -> MaintenanceWarningAmber
+        exists == true -> MaintenanceSuccessGreen
+        exists == false -> MaintenanceWarningAmber
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val statusLabel = when (exists) {
-        true -> "موجود في الراوتر"
-        false -> "غير مضاف"
-        null -> "لم يُفحص بعد"
+    val statusLabel = when {
+        isChecking && exists == null -> "جارٍ الفحص..."
+        exists == true && needsAttention -> "يحتاج تحديث/تفعيل"
+        exists == true -> "موجود في الراوتر"
+        exists == false -> "غير مضاف"
+        else -> "لم يُفحص بعد"
     }
 
     Surface(

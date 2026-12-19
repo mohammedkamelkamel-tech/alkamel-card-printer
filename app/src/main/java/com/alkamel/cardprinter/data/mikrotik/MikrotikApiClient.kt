@@ -256,12 +256,15 @@ class MikrotikApiClient(
             add(command)
             addAll(params)
         }
-        val maxAttempts = if (autoReconnect && lastCredentials != null) 2 else 1
+        // Never auto-replay mutating commands (/add, /set, /remove, /run) after a socket drop,
+        // because the router may have already committed the operation before closing the connection.
+        val allowAutoRetry = autoReconnect && lastCredentials != null && isReadOnlyCommand(command)
+        val maxAttempts = if (allowAutoRetry) 2 else 1
 
         for (attempt in 1..maxAttempts) {
             if (!isOpen) {
                 val creds = lastCredentials
-                if (autoReconnect && creds != null) {
+                if (autoReconnect && creds != null && (attempt == 1 || isReadOnlyCommand(command))) {
                     val recon = connectAndLogin(creds)
                     if (recon.isFailure) {
                         return@withContext Result.failure(
@@ -452,6 +455,7 @@ class MikrotikApiClient(
     private fun parseSentence(words: List<String>): RouterOsSentence {
         val type = words.firstOrNull().orEmpty()
         val attrs = LinkedHashMap<String, String>(words.size)
+        val plainWords = mutableListOf<String>()
         for (i in 1 until words.size) {
             val w = words[i]
             if (w.startsWith("=")) {
@@ -463,7 +467,12 @@ class MikrotikApiClient(
                 } else {
                     attrs[w.substring(1)] = ""
                 }
+            } else if (w.isNotBlank()) {
+                plainWords.add(w)
             }
+        }
+        if ((type == "!fatal" || type == "!trap") && attrs["message"].isNullOrBlank() && plainWords.isNotEmpty()) {
+            attrs["message"] = "$type: ${plainWords.joinToString(" ")}"
         }
         return RouterOsSentence(type = type, attributes = attrs)
     }

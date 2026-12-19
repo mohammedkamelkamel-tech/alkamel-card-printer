@@ -5,10 +5,14 @@ import com.alkamel.cardprinter.data.mikrotik.MaintenanceRunResult
 import com.alkamel.cardprinter.data.mikrotik.MikrotikCredentials
 import com.alkamel.cardprinter.data.mikrotik.MikrotikMaintenanceManager
 import com.alkamel.cardprinter.data.mikrotik.MikrotikSyncManager
+import com.alkamel.cardprinter.data.session.ActiveSession
+import com.alkamel.cardprinter.data.session.LocalSessionHolder
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedInputStream
@@ -24,16 +28,19 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Pure-JVM RouterOS Binary API socket tests for [MikrotikMaintenanceManager]:
  * - Verifies exact Scheduler (`hotspot enable`) and Script (`Al-Kamel-maintenance`) payloads
+ * - Verifies payload safety checks (no `/y`, no `/delay `, no firewall/address-list/import/reset)
  * - Verifies install-once behavior + post-install verification on the router
  * - Verifies idempotency returning «الأوامر موجودة في الروتر» without duplicates
- * - Verifies partial-missing installation (adds only missing item)
- * - Verifies immediate maintenance execution and graceful handling of router reboot disconnect
+ * - Verifies partial-missing installation and in-place repair of disabled scheduler / legacy `/y`
+ * - Verifies immediate maintenance execution via `=number=`, fallback, reboot disconnect,
+ *   pre-dispatch disconnect failure, and clear RouterOS trap error surfacing
  */
 class MikrotikMaintenanceTest {
 
     @After
     fun tearDown() {
         MikrotikSyncManager.closeTelemetryConnection()
+        LocalSessionHolder.clearSession()
     }
 
     @Test
@@ -63,9 +70,23 @@ class MikrotikMaintenanceTest {
         )
         assertFalse("Script must NOT contain invalid /y lines", MikrotikMaintenanceManager.SCRIPT_SOURCE.contains("/y"))
         assertFalse("Script must use :delay instead of /delay", MikrotikMaintenanceManager.SCRIPT_SOURCE.contains("/delay"))
+        assertFalse("Script must NEVER reference firewall", MikrotikMaintenanceManager.SCRIPT_SOURCE.lowercase().contains("firewall"))
+        assertFalse("Script must NEVER reference address-list", MikrotikMaintenanceManager.SCRIPT_SOURCE.lowercase().contains("address-list"))
         assertTrue("Script must end with /system reboot;", MikrotikMaintenanceManager.SCRIPT_SOURCE.trim().endsWith("/system reboot;"))
         assertEquals("alkamel-maintenance", MikrotikMaintenanceManager.MAINTENANCE_COMMENT)
         assertEquals("الأوامر موجودة في الروتر", MikrotikMaintenanceManager.MSG_COMMANDS_ALREADY_EXIST)
+    }
+
+    @Test
+    fun validateMaintenancePayloadSafety_blocksInvalidAndFirewallPayloads() {
+        assertNull(MikrotikMaintenanceManager.validateMaintenancePayloadSafety(MikrotikMaintenanceManager.SCHEDULER_ON_EVENT))
+        assertNull(MikrotikMaintenanceManager.validateMaintenancePayloadSafety(MikrotikMaintenanceManager.SCRIPT_SOURCE))
+
+        assertNotNull(MikrotikMaintenanceManager.validateMaintenancePayloadSafety("/system reboot;\n/y"))
+        assertNotNull(MikrotikMaintenanceManager.validateMaintenancePayloadSafety("/delay 20s;"))
+        assertNotNull(MikrotikMaintenanceManager.validateMaintenancePayloadSafety("/ip firewall address-list add list=test address=1.2.3.4"))
+        assertNotNull(MikrotikMaintenanceManager.validateMaintenancePayloadSafety("/system reset-configuration"))
+        assertNotNull(MikrotikMaintenanceManager.validateMaintenancePayloadSafety("/import file=evil.rsc"))
     }
 
     @Test
@@ -112,6 +133,10 @@ class MikrotikMaintenanceTest {
             assertEquals(2, addCommandsAfterSecond)
             assertEquals(1, srv.schedulers.size)
             assertEquals(1, srv.scripts.size)
+            assertTrue(
+                "Maintenance install must NEVER send firewall commands",
+                srv.seenCommands.none { it.contains("firewall", ignoreCase = true) }
+            )
         }
     }
 
@@ -142,7 +167,50 @@ class MikrotikMaintenanceTest {
     }
 
     @Test
-    fun runMaintenanceNow_executesScriptAndHandlesExpectedRebootSocketDrop() = runBlocking {
+    fun installMaintenanceCommandsOnce_repairsDisabledSchedulerInPlaceWithoutDuplicates() = runBlocking {
+        val server = MaintenanceMockRouterServer(
+            initialSchedulers = listOf(
+                mapOf(
+                    ".id" to "*10",
+                    "name" to "hotspot enable",
+                    "start-time" to "startup",
+                    "disabled" to "true",
+                    "on-event" to MikrotikMaintenanceManager.SCHEDULER_ON_EVENT
+                )
+            ),
+            initialScripts = listOf(
+                mapOf(
+                    ".id" to "*20",
+                    "name" to "Al-Kamel-maintenance",
+                    "source" to MikrotikMaintenanceManager.SCRIPT_SOURCE
+                )
+            )
+        )
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "secret")
+            val before = MikrotikMaintenanceManager.checkCommandsPresence(creds).getOrThrow()
+            assertTrue(before.schedulerExists)
+            assertTrue(before.schedulerDisabled)
+            assertTrue(before.schedulerNeedsUpgrade)
+            assertFalse(before.bothUpToDate)
+
+            val repaired = MikrotikMaintenanceManager.installMaintenanceCommandsOnce(creds)
+            assertTrue("Expected Installed/repaired result, got: $repaired", repaired is MaintenanceInstallResult.Installed)
+            assertEquals(0, srv.seenCommands.count { it == "/system/scheduler/add" })
+            assertEquals(1, srv.seenCommands.count { it == "/system/scheduler/set" })
+            assertEquals(1, srv.schedulers.size)
+            assertEquals("no", srv.schedulers[0]["disabled"])
+            assertEquals(MikrotikMaintenanceManager.MAINTENANCE_COMMENT, srv.schedulers[0]["comment"])
+
+            // Subsequent call returns AlreadyExists with zero writes
+            val second = MikrotikMaintenanceManager.installMaintenanceCommandsOnce(creds)
+            assertTrue(second is MaintenanceInstallResult.AlreadyExists)
+            assertEquals("الأوامر موجودة في الروتر", (second as MaintenanceInstallResult.AlreadyExists).message)
+        }
+    }
+
+    @Test
+    fun runMaintenanceNow_usesRouterOsNumberParameterAndHandlesExpectedRebootSocketDrop() = runBlocking {
         val server = MaintenanceMockRouterServer(
             dropConnectionOnScriptRun = true
         )
@@ -156,6 +224,93 @@ class MikrotikMaintenanceTest {
             assertEquals(1, srv.schedulers.size)
             assertEquals(1, srv.scripts.size)
             assertTrue(srv.seenCommands.contains("/system/script/run"))
+            val firstRunAttrs = srv.scriptRunRequests.firstOrNull().orEmpty()
+            assertTrue(
+                "RouterOS /system/script/run should send =number= first for v6/v7 compatibility, got: $firstRunAttrs",
+                firstRunAttrs.containsKey("number")
+            )
+            assertTrue(
+                "Maintenance run must NEVER send firewall commands",
+                srv.seenCommands.none { it.contains("firewall", ignoreCase = true) }
+            )
+        }
+    }
+
+    @Test
+    fun runMaintenanceNow_fallsBackToScriptNameWhenNumberIdRejected() = runBlocking {
+        val server = MaintenanceMockRouterServer(
+            initialSchedulers = listOf(
+                mapOf(
+                    ".id" to "*10",
+                    "name" to "hotspot enable",
+                    "start-time" to "startup",
+                    "on-event" to MikrotikMaintenanceManager.SCHEDULER_ON_EVENT
+                )
+            ),
+            initialScripts = listOf(
+                mapOf(
+                    ".id" to "*20",
+                    "name" to "Al-Kamel-maintenance",
+                    "source" to MikrotikMaintenanceManager.SCRIPT_SOURCE
+                )
+            ),
+            rejectScriptRunByIdOnly = true
+        )
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "secret")
+            val res = MikrotikMaintenanceManager.runMaintenanceNow(creds)
+            assertTrue("Expected fallback to script name to succeed, got: $res", res is MaintenanceRunResult.Success)
+            res as MaintenanceRunResult.Success
+            assertFalse("Both commands already existed, must not auto-install", res.autoInstalledMissingCommands)
+            assertEquals(0, srv.seenCommands.count { it == "/system/scheduler/add" || it == "/system/script/add" })
+            assertEquals(2, srv.scriptRunRequests.size)
+            assertEquals("*20", srv.scriptRunRequests[0]["number"])
+            assertEquals("Al-Kamel-maintenance", srv.scriptRunRequests[1]["number"])
+        }
+    }
+
+    @Test
+    fun runMaintenanceNow_preDispatchSocketDropReturnsFailureInsteadOfFakeSuccess() = runBlocking {
+        val server = MaintenanceMockRouterServer(
+            dropConnectionOnScriptPrint = true
+        )
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "secret")
+            val res = MikrotikMaintenanceManager.runMaintenanceNow(creds)
+            assertTrue(
+                "Drop BEFORE /system/script/run must return Failure (never fake reboot Success), got: $res",
+                res is MaintenanceRunResult.Failure
+            )
+            assertFalse(srv.seenCommands.contains("/system/script/run"))
+        }
+    }
+
+    @Test
+    fun runMaintenanceNow_surfacesScriptRunPermissionTrapAsFailure() = runBlocking {
+        val server = MaintenanceMockRouterServer(
+            initialSchedulers = listOf(
+                mapOf(
+                    ".id" to "*10",
+                    "name" to "hotspot enable",
+                    "start-time" to "startup",
+                    "on-event" to MikrotikMaintenanceManager.SCHEDULER_ON_EVENT
+                )
+            ),
+            initialScripts = listOf(
+                mapOf(
+                    ".id" to "*20",
+                    "name" to "Al-Kamel-maintenance",
+                    "source" to MikrotikMaintenanceManager.SCRIPT_SOURCE
+                )
+            ),
+            rejectScriptRunWithTrap = "not enough permissions"
+        )
+        server.use { srv ->
+            val creds = MikrotikCredentials("127.0.0.1", srv.port, "admin", "secret")
+            val res = MikrotikMaintenanceManager.runMaintenanceNow(creds)
+            assertTrue("Expected Failure on script run permission trap, got: $res", res is MaintenanceRunResult.Failure)
+            res as MaintenanceRunResult.Failure
+            assertTrue(res.errorMessage.contains("not enough permissions"))
         }
     }
 
@@ -289,16 +444,39 @@ class MikrotikMaintenanceTest {
         }
     }
 
+    @Test
+    fun activeSessionOfflineGuard_hasConfiguredRouterIsFalseInOfflineMode() {
+        val offlineSession = ActiveSession(
+            networkName = "الكامل",
+            hostAddress = "192.196.16.3",
+            port = 7712,
+            username = "admin",
+            password = "secret",
+            isOfflineMode = true
+        )
+        LocalSessionHolder.setSession(offlineSession)
+        assertFalse("Offline mode session must not report configured live router", offlineSession.hasConfiguredRouter)
+
+        val onlineSession = offlineSession.copy(isOfflineMode = false)
+        LocalSessionHolder.setSession(onlineSession)
+        assertTrue(onlineSession.hasConfiguredRouter)
+        assertNull(MikrotikMaintenanceManager.validateCredentials(onlineSession.toCredentials()))
+    }
+
     private class MaintenanceMockRouterServer(
         initialSchedulers: List<Map<String, String>> = emptyList(),
         initialScripts: List<Map<String, String>> = emptyList(),
         private val dropConnectionOnScriptRun: Boolean = false,
-        private val rejectWithPermissionTrap: Boolean = false
+        private val dropConnectionOnScriptPrint: Boolean = false,
+        private val rejectWithPermissionTrap: Boolean = false,
+        private val rejectScriptRunByIdOnly: Boolean = false,
+        private val rejectScriptRunWithTrap: String? = null
     ) : AutoCloseable {
 
         val schedulers = CopyOnWriteArrayList<Map<String, String>>(initialSchedulers)
         val scripts = CopyOnWriteArrayList<Map<String, String>>(initialScripts)
         val seenCommands = CopyOnWriteArrayList<String>()
+        val scriptRunRequests = CopyOnWriteArrayList<Map<String, String>>()
 
         private val idCounter = AtomicInteger(100)
         private val running = AtomicBoolean(true)
@@ -361,6 +539,10 @@ class MikrotikMaintenanceTest {
                             writeSentence(out, listOf("!done"))
                         }
                         "/system/script/print" -> {
+                            if (dropConnectionOnScriptPrint) {
+                                socket.close()
+                                break
+                            }
                             scripts.forEach { rec ->
                                 val reply = mutableListOf("!re")
                                 rec.forEach { (k, v) -> reply.add("=$k=$v") }
@@ -378,6 +560,24 @@ class MikrotikMaintenanceTest {
                                 rec[".id"] = id
                                 schedulers.add(rec)
                                 writeSentence(out, listOf("!done", "=ret=$id"))
+                            }
+                        }
+                        "/system/scheduler/set" -> {
+                            if (rejectWithPermissionTrap) {
+                                writeSentence(out, listOf("!trap", "=message=not enough permissions"))
+                                writeSentence(out, listOf("!done"))
+                            } else {
+                                val targetId = attrs[".id"].orEmpty()
+                                val idx = schedulers.indexOfFirst { it[".id"] == targetId }
+                                if (idx >= 0) {
+                                    val updated = LinkedHashMap(schedulers[idx])
+                                    attrs.forEach { (k, v) -> if (k != ".id") updated[k] = v }
+                                    schedulers[idx] = updated
+                                    writeSentence(out, listOf("!done"))
+                                } else {
+                                    writeSentence(out, listOf("!trap", "=message=no such item"))
+                                    writeSentence(out, listOf("!done"))
+                                }
                             }
                         }
                         "/system/script/add" -> {
@@ -411,7 +611,14 @@ class MikrotikMaintenanceTest {
                             }
                         }
                         "/system/script/run" -> {
-                            if (dropConnectionOnScriptRun) {
+                            scriptRunRequests.add(attrs)
+                            if (rejectScriptRunWithTrap != null) {
+                                writeSentence(out, listOf("!trap", "=message=$rejectScriptRunWithTrap"))
+                                writeSentence(out, listOf("!done"))
+                            } else if (rejectScriptRunByIdOnly && attrs["number"]?.startsWith("*") == true) {
+                                writeSentence(out, listOf("!trap", "=message=input does not match any value of number"))
+                                writeSentence(out, listOf("!done"))
+                            } else if (dropConnectionOnScriptRun) {
                                 socket.close()
                                 break
                             } else {
